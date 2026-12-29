@@ -1,4 +1,4 @@
-// Copyright (c) 2018-2022, The rav1e contributors. All rights reserved
+// Copyright (c) 2018-2026, The rav1e contributors. All rights reserved
 //
 // This source code is subject to the terms of the BSD 2 Clause License and
 // the Alliance for Open Media Patent License 1.0. If the BSD 2 Clause License
@@ -10,6 +10,7 @@
 use crate::api::FrameType;
 use crate::color::ChromaSampling::Cs400;
 use crate::context::*;
+use crate::cpu_features::CpuFeatureLevel;
 use crate::encoder::FrameInvariants;
 use crate::partition::RefType::*;
 use crate::predict::PredictionMode::*;
@@ -19,6 +20,14 @@ use crate::util::{clamp, ILog, Pixel};
 use crate::DeblockState;
 use rayon::iter::*;
 use std::cmp;
+
+cfg_if::cfg_if! {
+  if #[cfg(nasm_x86_64)] {
+    use crate::asm::x86::deblock::*;
+  } else {
+    use self::rust::*;
+  }
+}
 
 fn deblock_adjusted_level(
   deblock: &DeblockState, block: &Block, pli: usize, vertical: bool,
@@ -142,804 +151,602 @@ fn deblock_level(
   }
 }
 
-// four taps, 4 outputs (two are trivial)
-#[inline]
-fn filter_narrow2_4(
-  p1: i32, p0: i32, q0: i32, q1: i32, shift: usize,
-) -> [i32; 4] {
-  let filter0 = clamp(p1 - q1, -128 << shift, (128 << shift) - 1);
-  let filter1 =
-    clamp(filter0 + 3 * (q0 - p0) + 4, -128 << shift, (128 << shift) - 1) >> 3;
-  // be certain our optimization removing a clamp is sound
-  debug_assert!({
-    let base =
-      clamp(filter0 + 3 * (q0 - p0), -128 << shift, (128 << shift) - 1);
-    let test = clamp(base + 4, -128 << shift, (128 << shift) - 1) >> 3;
-    filter1 == test
-  });
-  let filter2 =
-    clamp(filter0 + 3 * (q0 - p0) + 3, -128 << shift, (128 << shift) - 1) >> 3;
-  // be certain our optimization removing a clamp is sound
-  debug_assert!({
-    let base =
-      clamp(filter0 + 3 * (q0 - p0), -128 << shift, (128 << shift) - 1);
-    let test = clamp(base + 3, -128 << shift, (128 << shift) - 1) >> 3;
-    filter2 == test
-  });
-  [
-    p1,
-    clamp(p0 + filter2, 0, (256 << shift) - 1),
-    clamp(q0 - filter1, 0, (256 << shift) - 1),
-    q1,
-  ]
-}
+pub(crate) mod rust {
+  use crate::context::MAX_LOOP_FILTER;
+  use crate::cpu_features::CpuFeatureLevel;
+  use crate::tiling::{PlaneRegion, PlaneRegionMut};
+  use crate::util::{clamp, Pixel};
+  use std::cmp;
 
-// six taps, 6 outputs (four are trivial)
-#[inline]
-fn filter_narrow2_6(
-  p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32, shift: usize,
-) -> [i32; 6] {
-  let x = filter_narrow2_4(p1, p0, q0, q1, shift);
-  [p2, x[0], x[1], x[2], x[3], q2]
-}
-
-// 12 taps, 12 outputs (ten are trivial)
-#[inline]
-fn filter_narrow2_12(
-  p5: i32, p4: i32, p3: i32, p2: i32, p1: i32, p0: i32, q0: i32, q1: i32,
-  q2: i32, q3: i32, q4: i32, q5: i32, shift: usize,
-) -> [i32; 12] {
-  let x = filter_narrow2_4(p1, p0, q0, q1, shift);
-  [p5, p4, p3, p2, x[0], x[1], x[2], x[3], q2, q3, q4, q5]
-}
-
-// four taps, 4 outputs
-#[inline]
-fn filter_narrow4_4(
-  p1: i32, p0: i32, q0: i32, q1: i32, shift: usize,
-) -> [i32; 4] {
-  let filter1 =
-    clamp(3 * (q0 - p0) + 4, -128 << shift, (128 << shift) - 1) >> 3;
-  // be certain our optimization removing a clamp is sound
-  debug_assert!({
-    let base = clamp(3 * (q0 - p0), -128 << shift, (128 << shift) - 1);
-    let test = clamp(base + 4, -128 << shift, (128 << shift) - 1) >> 3;
-    filter1 == test
-  });
-  let filter2 =
-    clamp(3 * (q0 - p0) + 3, -128 << shift, (128 << shift) - 1) >> 3;
-  // be certain our optimization removing a clamp is sound
-  debug_assert!({
-    let base = clamp(3 * (q0 - p0), -128 << shift, (128 << shift) - 1);
-    let test = clamp(base + 3, -128 << shift, (128 << shift) - 1) >> 3;
-    filter2 == test
-  });
-  let filter3 = (filter1 + 1) >> 1;
-  [
-    clamp(p1 + filter3, 0, (256 << shift) - 1),
-    clamp(p0 + filter2, 0, (256 << shift) - 1),
-    clamp(q0 - filter1, 0, (256 << shift) - 1),
-    clamp(q1 - filter3, 0, (256 << shift) - 1),
-  ]
-}
-
-// six taps, 6 outputs (two are trivial)
-#[inline]
-fn filter_narrow4_6(
-  p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32, shift: usize,
-) -> [i32; 6] {
-  let x = filter_narrow4_4(p1, p0, q0, q1, shift);
-  [p2, x[0], x[1], x[2], x[3], q2]
-}
-
-// 12 taps, 12 outputs (eight are trivial)
-#[inline]
-fn filter_narrow4_12(
-  p5: i32, p4: i32, p3: i32, p2: i32, p1: i32, p0: i32, q0: i32, q1: i32,
-  q2: i32, q3: i32, q4: i32, q5: i32, shift: usize,
-) -> [i32; 12] {
-  let x = filter_narrow4_4(p1, p0, q0, q1, shift);
-  [p5, p4, p3, p2, x[0], x[1], x[2], x[3], q2, q3, q4, q5]
-}
-
-// six taps, 4 outputs
-#[rustfmt::skip]
-#[inline]
-const fn filter_wide6_4(
-  p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32
-) -> [i32; 4] {
-  [
-    (p2*3 + p1*2 + p0*2 + q0   + (1<<2)) >> 3,
-    (p2   + p1*2 + p0*2 + q0*2 + q1   + (1<<2)) >> 3,
-           (p1   + p0*2 + q0*2 + q1*2 + q2   + (1<<2)) >> 3,
-                  (p0   + q0*2 + q1*2 + q2*3 + (1<<2)) >> 3
-  ]
-}
-
-// eight taps, 6 outputs
-#[rustfmt::skip]
-#[inline]
-const fn filter_wide8_6(
-  p3: i32, p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32, q3: i32
-) -> [i32; 6] {
-  [
-    (p3*3 + p2*2 + p1   + p0   + q0   + (1<<2)) >> 3,
-    (p3*2 + p2   + p1*2 + p0   + q0   + q1   + (1<<2)) >> 3,
-    (p3   + p2   + p1   + p0*2 + q0   + q1   + q2   +(1<<2)) >> 3,
-           (p2   + p1   + p0   + q0*2 + q1   + q2   + q3   + (1<<2)) >> 3,
-                  (p1   + p0   + q0   + q1*2 + q2   + q3*2 + (1<<2)) >> 3,
-                         (p0   + q0   + q1   + q2*2 + q3*3 + (1<<2)) >> 3
-  ]
-}
-
-// 12 taps, 12 outputs (six are trivial)
-#[inline]
-const fn filter_wide8_12(
-  p5: i32, p4: i32, p3: i32, p2: i32, p1: i32, p0: i32, q0: i32, q1: i32,
-  q2: i32, q3: i32, q4: i32, q5: i32,
-) -> [i32; 12] {
-  let x = filter_wide8_6(p3, p2, p1, p0, q0, q1, q2, q3);
-  [p5, p4, p3, x[0], x[1], x[2], x[3], x[4], x[5], q3, q4, q5]
-}
-
-// fourteen taps, 12 outputs
-#[rustfmt::skip]
-#[inline]
-const fn filter_wide14_12(
-  p6: i32, p5: i32, p4: i32, p3: i32, p2: i32, p1: i32, p0: i32, q0: i32,
-  q1: i32, q2: i32, q3: i32, q4: i32, q5: i32, q6: i32
-) -> [i32; 12] {
-  [
-    (p6*7 + p5*2 + p4*2 + p3   + p2   + p1   + p0   + q0   + (1<<3)) >> 4,
-    (p6*5 + p5*2 + p4*2 + p3*2 + p2   + p1   + p0   + q0   + q1   + (1<<3)) >> 4,
-    (p6*4 + p5   + p4*2 + p3*2 + p2*2 + p1   + p0   + q0   + q1   + q2   + (1<<3)) >> 4,
-    (p6*3 + p5   + p4   + p3*2 + p2*2 + p1*2 + p0   + q0   + q1   + q2   + q3   + (1<<3)) >> 4,
-    (p6*2 + p5   + p4   + p3   + p2*2 + p1*2 + p0*2 + q0   + q1   + q2   + q3   + q4   + (1<<3)) >> 4,
-    (p6   + p5   + p4   + p3   + p2   + p1*2 + p0*2 + q0*2 + q1   + q2   + q3   + q4   + q5   + (1<<3)) >> 4,
-           (p5   + p4   + p3   + p2   + p1   + p0*2 + q0*2 + q1*2 + q2   + q3   + q4   + q5   + q6 + (1<<3)) >> 4,
-                  (p4   + p3   + p2   + p1   + p0   + q0*2 + q1*2 + q2*2 + q3   + q4   + q5   + q6*2 + (1<<3)) >> 4,
-                         (p3   + p2   + p1   + p0   + q0   + q1*2 + q2*2 + q3*2 + q4   + q5   + q6*3 + (1<<3)) >> 4,
-                                (p2   + p1   + p0   + q0   + q1   + q2*2 + q3*2 + q4*2 + q5   + q6*4 + (1<<3)) >> 4,
-                                       (p1   + p0   + q0   + q1   + q2   + q3*2 + q4*2 + q5*2 + q6*5 + (1<<3)) >> 4,
-                                              (p0   + q0   + q1   + q2   + q3   + q4*2 + q5*2 + q6*7 + (1<<3)) >> 4
-  ]
-}
-
-#[inline]
-fn copy_horizontal<T: Pixel>(
-  dst: &mut PlaneRegionMut<'_, T>, x: usize, y: usize, src: &[i32],
-) {
-  let row = &mut dst[y][x..];
-  for (dst, src) in row.iter_mut().take(src.len()).zip(src) {
-    *dst = T::cast_from(*src);
+  // four taps, 4 outputs (two are trivial)
+  #[inline]
+  fn filter_narrow2_4(
+    p1: i32, p0: i32, q0: i32, q1: i32, shift: usize,
+  ) -> [i32; 4] {
+    let filter0 = clamp(p1 - q1, -128 << shift, (128 << shift) - 1);
+    let filter1 =
+      clamp(filter0 + 3 * (q0 - p0) + 4, -128 << shift, (128 << shift) - 1)
+        >> 3;
+    // be certain our optimization removing a clamp is sound
+    debug_assert!({
+      let base =
+        clamp(filter0 + 3 * (q0 - p0), -128 << shift, (128 << shift) - 1);
+      let test = clamp(base + 4, -128 << shift, (128 << shift) - 1) >> 3;
+      filter1 == test
+    });
+    let filter2 =
+      clamp(filter0 + 3 * (q0 - p0) + 3, -128 << shift, (128 << shift) - 1)
+        >> 3;
+    // be certain our optimization removing a clamp is sound
+    debug_assert!({
+      let base =
+        clamp(filter0 + 3 * (q0 - p0), -128 << shift, (128 << shift) - 1);
+      let test = clamp(base + 3, -128 << shift, (128 << shift) - 1) >> 3;
+      filter2 == test
+    });
+    [
+      p1,
+      clamp(p0 + filter2, 0, (256 << shift) - 1),
+      clamp(q0 - filter1, 0, (256 << shift) - 1),
+      q1,
+    ]
   }
-}
 
-#[inline]
-fn copy_vertical<T: Pixel>(
-  dst: &mut PlaneRegionMut<'_, T>, x: usize, y: usize, src: &[i32],
-) {
-  for (i, v) in src.iter().enumerate() {
-    let p = &mut dst[y + i][x];
-    *p = T::cast_from(*v);
+  // four taps, 4 outputs
+  #[inline]
+  fn filter_narrow4_4(
+    p1: i32, p0: i32, q0: i32, q1: i32, shift: usize,
+  ) -> [i32; 4] {
+    let filter1 =
+      clamp(3 * (q0 - p0) + 4, -128 << shift, (128 << shift) - 1) >> 3;
+    // be certain our optimization removing a clamp is sound
+    debug_assert!({
+      let base = clamp(3 * (q0 - p0), -128 << shift, (128 << shift) - 1);
+      let test = clamp(base + 4, -128 << shift, (128 << shift) - 1) >> 3;
+      filter1 == test
+    });
+    let filter2 =
+      clamp(3 * (q0 - p0) + 3, -128 << shift, (128 << shift) - 1) >> 3;
+    // be certain our optimization removing a clamp is sound
+    debug_assert!({
+      let base = clamp(3 * (q0 - p0), -128 << shift, (128 << shift) - 1);
+      let test = clamp(base + 3, -128 << shift, (128 << shift) - 1) >> 3;
+      filter2 == test
+    });
+    let filter3 = (filter1 + 1) >> 1;
+    [
+      clamp(p1 + filter3, 0, (256 << shift) - 1),
+      clamp(p0 + filter2, 0, (256 << shift) - 1),
+      clamp(q0 - filter1, 0, (256 << shift) - 1),
+      clamp(q1 - filter3, 0, (256 << shift) - 1),
+    ]
   }
-}
 
-#[inline]
-fn stride_sse<const LEN: usize>(a: &[i32; LEN], b: &[i32; LEN]) -> i64 {
-  a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<i32>() as i64
-}
-
-#[inline]
-const fn _level_to_limit(level: i32, shift: usize) -> i32 {
-  level << shift
-}
-
-#[inline]
-const fn limit_to_level(limit: i32, shift: usize) -> i32 {
-  (limit + (1 << shift) - 1) >> shift
-}
-
-#[inline]
-const fn _level_to_blimit(level: i32, shift: usize) -> i32 {
-  (3 * level + 4) << shift
-}
-
-#[inline]
-const fn blimit_to_level(blimit: i32, shift: usize) -> i32 {
-  (((blimit + (1 << shift) - 1) >> shift) - 2) / 3
-}
-
-#[inline]
-const fn _level_to_thresh(level: i32, shift: usize) -> i32 {
-  level >> 4 << shift
-}
-
-#[inline]
-const fn thresh_to_level(thresh: i32, shift: usize) -> i32 {
-  (thresh + (1 << shift) - 1) >> shift << 4
-}
-
-#[inline]
-fn nhev4(p1: i32, p0: i32, q0: i32, q1: i32, shift: usize) -> usize {
-  thresh_to_level(cmp::max((p1 - p0).abs(), (q1 - q0).abs()), shift) as usize
-}
-
-#[inline]
-fn mask4(p1: i32, p0: i32, q0: i32, q1: i32, shift: usize) -> usize {
-  cmp::max(
-    limit_to_level(cmp::max((p1 - p0).abs(), (q1 - q0).abs()), shift),
-    blimit_to_level((p0 - q0).abs() * 2 + (p1 - q1).abs() / 2, shift),
-  ) as usize
-}
-
-#[inline]
-fn deblock_size4_inner(
-  [p1, p0, q0, q1]: [i32; 4], level: usize, bd: usize,
-) -> Option<[i32; 4]> {
-  if mask4(p1, p0, q0, q1, bd - 8) <= level {
-    let x = if nhev4(p1, p0, q0, q1, bd - 8) <= level {
-      filter_narrow4_4(p1, p0, q0, q1, bd - 8)
-    } else {
-      filter_narrow2_4(p1, p0, q0, q1, bd - 8)
-    };
-    Some(x)
-  } else {
-    None
+  // six taps, 4 outputs (telescoping recurrence, identical to direct sums)
+  #[inline]
+  const fn filter_wide6_4(
+    p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32,
+  ) -> [i32; 4] {
+    let s0 = p2 * 3 + p1 * 2 + p0 * 2 + q0 + 4;
+    let s1 = s0 - p2 * 2 + q0 + q1;
+    let s2 = s1 - p2 - p1 + q1 + q2;
+    let s3 = s2 - p1 - p0 + q2 * 2;
+    [s0 >> 3, s1 >> 3, s2 >> 3, s3 >> 3]
   }
-}
 
-// Assumes rec[0] is set 2 taps back from the edge
-fn deblock_v_size4<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
-) {
-  for y in 0..4 {
-    let p = &rec[y];
-    let vals = [p[0].as_(), p[1].as_(), p[2].as_(), p[3].as_()];
-    if let Some(data) = deblock_size4_inner(vals, level, bd) {
-      copy_horizontal(rec, 0, y, &data);
+  // eight taps, 6 outputs (telescoping recurrence, identical to direct sums)
+  #[inline]
+  const fn filter_wide8_6(
+    p3: i32, p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32, q3: i32,
+  ) -> [i32; 6] {
+    let s0 = p3 * 3 + p2 * 2 + p1 + p0 + q0 + 4;
+    let s1 = s0 - p3 - p2 + p1 + q1;
+    let s2 = s1 - p3 - p1 + p0 + q2;
+    let s3 = s2 - p3 - p0 + q0 + q3;
+    let s4 = s3 - p2 - q0 + q1 + q3;
+    let s5 = s4 - p1 - q1 + q2 + q3;
+    [s0 >> 3, s1 >> 3, s2 >> 3, s3 >> 3, s4 >> 3, s5 >> 3]
+  }
+
+  // fourteen taps, 12 outputs (telescoping recurrence, identical to direct sums)
+  #[inline]
+  const fn filter_wide14_12(
+    p6: i32, p5: i32, p4: i32, p3: i32, p2: i32, p1: i32, p0: i32, q0: i32,
+    q1: i32, q2: i32, q3: i32, q4: i32, q5: i32, q6: i32,
+  ) -> [i32; 12] {
+    let s0 = p6 * 7 + p5 * 2 + p4 * 2 + p3 + p2 + p1 + p0 + q0 + 8;
+    let s1 = s0 - p6 * 2 + p3 + q1;
+    let s2 = s1 - p6 - p5 + p2 + q2;
+    let s3 = s2 - p6 - p4 + p1 + q3;
+    let s4 = s3 - p6 - p3 + p0 + q4;
+    let s5 = s4 - p6 - p2 + q0 + q5;
+    let s6 = s5 - p6 - p1 + q1 + q6;
+    let s7 = s6 - p5 - p0 + q2 + q6;
+    let s8 = s7 - p4 - q0 + q3 + q6;
+    let s9 = s8 - p3 - q1 + q4 + q6;
+    let s10 = s9 - p2 - q2 + q5 + q6;
+    let s11 = s10 - p1 - q3 + q6 * 2;
+    [
+      s0 >> 4,
+      s1 >> 4,
+      s2 >> 4,
+      s3 >> 4,
+      s4 >> 4,
+      s5 >> 4,
+      s6 >> 4,
+      s7 >> 4,
+      s8 >> 4,
+      s9 >> 4,
+      s10 >> 4,
+      s11 >> 4,
+    ]
+  }
+
+  #[inline]
+  fn copy_horizontal<T: Pixel>(
+    dst: &mut PlaneRegionMut<'_, T>, x: usize, y: usize, src: &[i32],
+  ) {
+    let row = &mut dst[y][x..];
+    for (dst, src) in row.iter_mut().take(src.len()).zip(src) {
+      *dst = T::cast_from(*src);
     }
   }
-}
 
-// Assumes rec[0] is set 2 taps back from the edge
-fn deblock_h_size4<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
-) {
-  for x in 0..4 {
-    let vals =
-      [rec[0][x].as_(), rec[1][x].as_(), rec[2][x].as_(), rec[3][x].as_()];
-    if let Some(data) = deblock_size4_inner(vals, level, bd) {
-      copy_vertical(rec, x, 0, &data);
+  #[inline]
+  fn copy_vertical<T: Pixel>(
+    dst: &mut PlaneRegionMut<'_, T>, x: usize, y: usize, src: &[i32],
+  ) {
+    for (i, v) in src.iter().enumerate() {
+      let p = &mut dst[y + i][x];
+      *p = T::cast_from(*v);
     }
   }
-}
 
-// Assumes rec[0] and src[0] are set 2 taps back from the edge.
-// Accesses four taps, accumulates four pixels into the tally
-fn sse_size4<T: Pixel>(
-  rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
-  tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
-) {
-  for i in 0..4 {
-    let (p1, p0, q0, q1, a) = if horizontal_p {
-      (
-        rec[0][i].as_(),
-        rec[1][i].as_(),
-        rec[2][i].as_(),
-        rec[3][i].as_(),
-        [src[0][i].as_(), src[1][i].as_(), src[2][i].as_(), src[3][i].as_()],
-      )
-    } else {
-      (
-        rec[i][0].as_(),
-        rec[i][1].as_(),
-        rec[i][2].as_(),
-        rec[i][3].as_(),
-        [src[i][0].as_(), src[i][1].as_(), src[i][2].as_(), src[i][3].as_()],
-      )
-    };
-
-    // three possibilities: no filter, narrow2 and narrow4
-    // All possibilities produce four outputs
-    let none: [_; 4] = [p1, p0, q0, q1];
-    let narrow2 = filter_narrow2_4(p1, p0, q0, q1, bd - 8);
-    let narrow4 = filter_narrow4_4(p1, p0, q0, q1, bd - 8);
-
-    // mask4 sets the dividing line for filter vs no filter
-    // nhev4 sets the dividing line between narrow2 and narrow4
-    let mask = clamp(mask4(p1, p0, q0, q1, bd - 8), 1, MAX_LOOP_FILTER + 1);
-    let nhev = clamp(nhev4(p1, p0, q0, q1, bd - 8), mask, MAX_LOOP_FILTER + 1);
-
-    // sse for each; short-circuit the 'special' no-op cases.
-    let sse_none = stride_sse(&a, &none);
-    let sse_narrow2 =
-      if nhev != mask { stride_sse(&a, &narrow2) } else { sse_none };
-    let sse_narrow4 = if nhev <= MAX_LOOP_FILTER {
-      stride_sse(&a, &narrow4)
-    } else {
-      sse_none
-    };
-
-    // accumulate possible filter values into the tally
-    // level 0 is a special case
-    tally[0] += sse_none;
-    tally[mask] -= sse_none;
-    tally[mask] += sse_narrow2;
-    tally[nhev] -= sse_narrow2;
-    tally[nhev] += sse_narrow4;
+  #[inline]
+  const fn sq_diff(a: i32, b: i32) -> i64 {
+    let d = a - b;
+    (d * d) as i64
   }
-}
 
-#[inline]
-fn mask6(
-  p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32, shift: usize,
-) -> usize {
-  cmp::max(
-    limit_to_level(
+  #[inline]
+  const fn limit_to_level(limit: i32, shift: usize) -> i32 {
+    (limit + (1 << shift) - 1) >> shift
+  }
+
+  // Exact division by 3 for q = (blimit + (1 << shift) - 1) >> shift <= 767
+  // (maximum possible q across 8/10/12-bit pixels is 640).
+  #[inline]
+  const fn blimit_to_level(blimit: i32, shift: usize) -> i32 {
+    let q = (blimit + (1 << shift) - 1) >> shift;
+    let x = if q >= 2 { q - 2 } else { 0 };
+    (x * 21846) >> 16
+  }
+
+  #[inline]
+  const fn thresh_to_level(thresh: i32, shift: usize) -> i32 {
+    (thresh + (1 << shift) - 1) >> shift << 4
+  }
+
+  #[inline]
+  fn sse_narrow_deltas(
+    p1: i32, p0: i32, q0: i32, q1: i32, a_p1: i32, a_p0: i32, a_q0: i32,
+    a_q1: i32, sq_p1: i64, sq_p0: i64, sq_q0: i64, sq_q1: i64, mask: usize,
+    nhev: usize, shift: usize,
+  ) -> (i64, i64) {
+    let d1 = if nhev != mask {
+      let n2 = filter_narrow2_4(p1, p0, q0, q1, shift);
+      (sq_diff(a_p0, n2[1]) + sq_diff(a_q0, n2[2])) - (sq_p0 + sq_q0)
+    } else {
+      0
+    };
+    let d2 = if nhev <= MAX_LOOP_FILTER {
+      let n4 = filter_narrow4_4(p1, p0, q0, q1, shift);
+      (sq_diff(a_p1, n4[0])
+        + sq_diff(a_p0, n4[1])
+        + sq_diff(a_q0, n4[2])
+        + sq_diff(a_q1, n4[3]))
+        - (sq_p1 + sq_p0 + sq_q0 + sq_q1)
+        - d1
+    } else {
+      -d1
+    };
+    (d1, d2)
+  }
+
+  #[inline]
+  fn deblock_size4_inner(
+    [p1, p0, q0, q1]: [i32; 4], level: usize, bd: usize,
+  ) -> Option<[i32; 4]> {
+    let shift = bd - 8;
+    let limit = (level as i32) << shift;
+    let blimit = (3 * level as i32 + 4) << shift;
+    let inner = cmp::max((p1 - p0).abs(), (q1 - q0).abs());
+    let bl = (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1);
+    if inner <= limit && bl <= blimit {
+      let thresh = (level as i32 >> 4) << shift;
+      let x = if inner <= thresh {
+        filter_narrow4_4(p1, p0, q0, q1, shift)
+      } else {
+        filter_narrow2_4(p1, p0, q0, q1, shift)
+      };
+      Some(x)
+    } else {
+      None
+    }
+  }
+
+  // Assumes rec[0] is set 2 taps back from the edge
+  #[inline]
+  pub fn deblock_v_size4<T: Pixel>(
+    rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+    _cpu: CpuFeatureLevel,
+  ) {
+    for y in 0..4 {
+      let p = &rec[y];
+      let vals = [p[0].as_(), p[1].as_(), p[2].as_(), p[3].as_()];
+      if let Some(data) = deblock_size4_inner(vals, level, bd) {
+        copy_horizontal(rec, 0, y, &data);
+      }
+    }
+  }
+
+  // Assumes rec[0] is set 2 taps back from the edge
+  #[inline]
+  pub fn deblock_h_size4<T: Pixel>(
+    rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+    _cpu: CpuFeatureLevel,
+  ) {
+    for x in 0..4 {
+      let vals =
+        [rec[0][x].as_(), rec[1][x].as_(), rec[2][x].as_(), rec[3][x].as_()];
+      if let Some(data) = deblock_size4_inner(vals, level, bd) {
+        copy_vertical(rec, x, 0, &data);
+      }
+    }
+  }
+
+  // Assumes rec[0] and src[0] are set 2 taps back from the edge.
+  // Accesses four taps, accumulates four pixels into the tally
+  #[inline]
+  pub fn sse_size4<T: Pixel>(
+    rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
+    tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
+    _cpu: CpuFeatureLevel,
+  ) {
+    let shift = bd - 8;
+    for i in 0..4 {
+      let (p1, p0, q0, q1, a) = if horizontal_p {
+        (
+          rec[0][i].as_(),
+          rec[1][i].as_(),
+          rec[2][i].as_(),
+          rec[3][i].as_(),
+          [src[0][i].as_(), src[1][i].as_(), src[2][i].as_(), src[3][i].as_()],
+        )
+      } else {
+        (
+          rec[i][0].as_(),
+          rec[i][1].as_(),
+          rec[i][2].as_(),
+          rec[i][3].as_(),
+          [src[i][0].as_(), src[i][1].as_(), src[i][2].as_(), src[i][3].as_()],
+        )
+      };
+
+      let sq0 = sq_diff(a[0], p1);
+      let sq1 = sq_diff(a[1], p0);
+      let sq2 = sq_diff(a[2], q0);
+      let sq3 = sq_diff(a[3], q1);
+      let sse_none = sq0 + sq1 + sq2 + sq3;
+      tally[0] += sse_none;
+
+      let inner = cmp::max((p1 - p0).abs(), (q1 - q0).abs());
+      let bl = (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1);
+      let mask = clamp(
+        cmp::max(limit_to_level(inner, shift), blimit_to_level(bl, shift))
+          as usize,
+        1,
+        MAX_LOOP_FILTER + 1,
+      );
+      if mask == MAX_LOOP_FILTER + 1 {
+        continue;
+      }
+      let nhev = clamp(
+        thresh_to_level(inner, shift) as usize,
+        mask,
+        MAX_LOOP_FILTER + 1,
+      );
+      let (d1, d2) = sse_narrow_deltas(
+        p1, p0, q0, q1, a[0], a[1], a[2], a[3], sq0, sq1, sq2, sq3, mask,
+        nhev, shift,
+      );
+      tally[mask] += d1;
+      tally[nhev] += d2;
+    }
+  }
+
+  #[inline]
+  fn flat6(p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32) -> i32 {
+    cmp::max(
+      (p1 - p0).abs(),
+      cmp::max((q1 - q0).abs(), cmp::max((p2 - p0).abs(), (q2 - q0).abs())),
+    )
+  }
+
+  #[inline]
+  fn deblock_size6_inner(
+    [p2, p1, p0, q0, q1, q2]: [i32; 6], level: usize, bd: usize,
+  ) -> Option<[i32; 4]> {
+    let shift = bd - 8;
+    let limit = (level as i32) << shift;
+    let blimit = (3 * level as i32 + 4) << shift;
+    let d10 = (p1 - p0).abs();
+    let dq10 = (q1 - q0).abs();
+    let inner = cmp::max(d10, dq10);
+    let adj = cmp::max(inner, cmp::max((p2 - p1).abs(), (q2 - q1).abs()));
+    let bl = (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1);
+    if adj <= limit && bl <= blimit {
+      let flat = 1i32 << shift;
+      let thresh = (level as i32 >> 4) << shift;
+      let x = if cmp::max(inner, cmp::max((p2 - p0).abs(), (q2 - q0).abs()))
+        <= flat
+      {
+        filter_wide6_4(p2, p1, p0, q0, q1, q2)
+      } else if inner <= thresh {
+        filter_narrow4_4(p1, p0, q0, q1, shift)
+      } else {
+        filter_narrow2_4(p1, p0, q0, q1, shift)
+      };
+      Some(x)
+    } else {
+      None
+    }
+  }
+
+  // Assumes slice[0] is set 3 taps back from the edge
+  pub fn deblock_v_size6<T: Pixel>(
+    rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+    _cpu: CpuFeatureLevel,
+  ) {
+    for y in 0..4 {
+      let p = &rec[y];
+      let vals = [
+        p[0].as_(),
+        p[1].as_(),
+        p[2].as_(),
+        p[3].as_(),
+        p[4].as_(),
+        p[5].as_(),
+      ];
+      if let Some(data) = deblock_size6_inner(vals, level, bd) {
+        copy_horizontal(rec, 1, y, &data);
+      }
+    }
+  }
+
+  // Assumes slice[0] is set 3 taps back from the edge
+  pub fn deblock_h_size6<T: Pixel>(
+    rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+    _cpu: CpuFeatureLevel,
+  ) {
+    for x in 0..4 {
+      let vals = [
+        rec[0][x].as_(),
+        rec[1][x].as_(),
+        rec[2][x].as_(),
+        rec[3][x].as_(),
+        rec[4][x].as_(),
+        rec[5][x].as_(),
+      ];
+      if let Some(data) = deblock_size6_inner(vals, level, bd) {
+        copy_vertical(rec, x, 1, &data);
+      }
+    }
+  }
+
+  // Assumes rec[0] and src[0] are set 3 taps back from the edge.
+  // Accesses six taps, accumulates four pixels into the tally
+  pub fn sse_size6<T: Pixel>(
+    rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
+    tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
+    _cpu: CpuFeatureLevel,
+  ) {
+    let shift = bd - 8;
+    let flat = 1i32 << shift;
+    for i in 0..4 {
+      let (p2, p1, p0, q0, q1, q2, a): (
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        [i32; 4],
+      ) = if horizontal_p {
+        (
+          rec[0][i].as_(),
+          rec[1][i].as_(),
+          rec[2][i].as_(),
+          rec[3][i].as_(),
+          rec[4][i].as_(),
+          rec[5][i].as_(),
+          [src[1][i].as_(), src[2][i].as_(), src[3][i].as_(), src[4][i].as_()],
+        )
+      } else {
+        (
+          rec[i][0].as_(),
+          rec[i][1].as_(),
+          rec[i][2].as_(),
+          rec[i][3].as_(),
+          rec[i][4].as_(),
+          rec[i][5].as_(),
+          [src[i][1].as_(), src[i][2].as_(), src[i][3].as_(), src[i][4].as_()],
+        )
+      };
+
+      let sq0 = sq_diff(a[0], p1);
+      let sq1 = sq_diff(a[1], p0);
+      let sq2 = sq_diff(a[2], q0);
+      let sq3 = sq_diff(a[3], q1);
+      let sse_none = sq0 + sq1 + sq2 + sq3;
+      tally[0] += sse_none;
+
+      let inner = cmp::max((p1 - p0).abs(), (q1 - q0).abs());
+      let adj = cmp::max(inner, cmp::max((p2 - p1).abs(), (q2 - q1).abs()));
+      let bl = (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1);
+      let mask = clamp(
+        cmp::max(limit_to_level(adj, shift), blimit_to_level(bl, shift))
+          as usize,
+        1,
+        MAX_LOOP_FILTER + 1,
+      );
+      if mask == MAX_LOOP_FILTER + 1 {
+        continue;
+      }
+
+      if flat6(p2, p1, p0, q0, q1, q2) <= flat {
+        let w = filter_wide6_4(p2, p1, p0, q0, q1, q2);
+        let sse_w = sq_diff(a[0], w[0])
+          + sq_diff(a[1], w[1])
+          + sq_diff(a[2], w[2])
+          + sq_diff(a[3], w[3]);
+        tally[mask] += sse_w - sse_none;
+      } else {
+        let nhev = clamp(
+          thresh_to_level(inner, shift) as usize,
+          mask,
+          MAX_LOOP_FILTER + 1,
+        );
+        let (d1, d2) = sse_narrow_deltas(
+          p1, p0, q0, q1, a[0], a[1], a[2], a[3], sq0, sq1, sq2, sq3, mask,
+          nhev, shift,
+        );
+        tally[mask] += d1;
+        tally[nhev] += d2;
+      }
+    }
+  }
+
+  #[inline]
+  fn flat8(
+    p3: i32, p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32, q3: i32,
+  ) -> i32 {
+    cmp::max(
+      (p1 - p0).abs(),
       cmp::max(
-        (p2 - p1).abs(),
-        cmp::max((p1 - p0).abs(), cmp::max((q2 - q1).abs(), (q1 - q0).abs())),
-      ),
-      shift,
-    ),
-    blimit_to_level((p0 - q0).abs() * 2 + (p1 - q1).abs() / 2, shift),
-  ) as usize
-}
-
-#[inline]
-fn flat6(p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32) -> usize {
-  cmp::max(
-    (p1 - p0).abs(),
-    cmp::max((q1 - q0).abs(), cmp::max((p2 - p0).abs(), (q2 - q0).abs())),
-  ) as usize
-}
-
-#[inline]
-fn deblock_size6_inner(
-  [p2, p1, p0, q0, q1, q2]: [i32; 6], level: usize, bd: usize,
-) -> Option<[i32; 4]> {
-  if mask6(p2, p1, p0, q0, q1, q2, bd - 8) <= level {
-    let flat = 1 << (bd - 8);
-    let x = if flat6(p2, p1, p0, q0, q1, q2) <= flat {
-      filter_wide6_4(p2, p1, p0, q0, q1, q2)
-    } else if nhev4(p1, p0, q0, q1, bd - 8) <= level {
-      filter_narrow4_4(p1, p0, q0, q1, bd - 8)
-    } else {
-      filter_narrow2_4(p1, p0, q0, q1, bd - 8)
-    };
-    Some(x)
-  } else {
-    None
-  }
-}
-
-// Assumes slice[0] is set 3 taps back from the edge
-fn deblock_v_size6<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
-) {
-  for y in 0..4 {
-    let p = &rec[y];
-    let vals =
-      [p[0].as_(), p[1].as_(), p[2].as_(), p[3].as_(), p[4].as_(), p[5].as_()];
-    if let Some(data) = deblock_size6_inner(vals, level, bd) {
-      copy_horizontal(rec, 1, y, &data);
-    }
-  }
-}
-
-// Assumes slice[0] is set 3 taps back from the edge
-fn deblock_h_size6<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
-) {
-  for x in 0..4 {
-    let vals = [
-      rec[0][x].as_(),
-      rec[1][x].as_(),
-      rec[2][x].as_(),
-      rec[3][x].as_(),
-      rec[4][x].as_(),
-      rec[5][x].as_(),
-    ];
-    if let Some(data) = deblock_size6_inner(vals, level, bd) {
-      copy_vertical(rec, x, 1, &data);
-    }
-  }
-}
-
-// Assumes rec[0] and src[0] are set 3 taps back from the edge.
-// Accesses six taps, accumulates four pixels into the tally
-fn sse_size6<T: Pixel>(
-  rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
-  tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
-) {
-  let flat = 1 << (bd - 8);
-  for i in 0..4 {
-    let (p2, p1, p0, q0, q1, q2, a) = if horizontal_p {
-      // six taps
-      (
-        rec[0][i].as_(),
-        rec[1][i].as_(),
-        rec[2][i].as_(),
-        rec[3][i].as_(),
-        rec[4][i].as_(),
-        rec[5][i].as_(),
-        // four pixels to compare so offset one forward
-        [src[1][i].as_(), src[2][i].as_(), src[3][i].as_(), src[4][i].as_()],
-      )
-    } else {
-      // six taps
-      (
-        rec[i][0].as_(),
-        rec[i][1].as_(),
-        rec[i][2].as_(),
-        rec[i][3].as_(),
-        rec[i][4].as_(),
-        rec[i][5].as_(),
-        // four pixels to compare so offset one forward
-        [src[i][1].as_(), src[i][2].as_(), src[i][3].as_(), src[i][4].as_()],
-      )
-    };
-
-    // Four possibilities: no filter, wide6, narrow2 and narrow4
-    // All possibilities produce four outputs
-    let none: [_; 4] = [p1, p0, q0, q1];
-    let wide6 = filter_wide6_4(p2, p1, p0, q0, q1, q2);
-    let narrow2 = filter_narrow2_4(p1, p0, q0, q1, bd - 8);
-    let narrow4 = filter_narrow4_4(p1, p0, q0, q1, bd - 8);
-
-    // mask6 sets the dividing line for filter vs no filter
-    // flat6 decides between wide and narrow filters (unrelated to level)
-    // nhev4 sets the dividing line between narrow2 and narrow4
-    let mask =
-      clamp(mask6(p2, p1, p0, q0, q1, q2, bd - 8), 1, MAX_LOOP_FILTER + 1);
-    let flatp = flat6(p2, p1, p0, q0, q1, q2) <= flat;
-    let nhev = clamp(nhev4(p1, p0, q0, q1, bd - 8), mask, MAX_LOOP_FILTER + 1);
-
-    // sse for each; short-circuit the 'special' no-op cases.
-    let sse_none = stride_sse(&a, &none);
-    let sse_wide6 = if flatp && mask <= MAX_LOOP_FILTER {
-      stride_sse(&a, &wide6)
-    } else {
-      sse_none
-    };
-    let sse_narrow2 =
-      if !flatp && nhev != mask { stride_sse(&a, &narrow2) } else { sse_none };
-    let sse_narrow4 = if !flatp && nhev <= MAX_LOOP_FILTER {
-      stride_sse(&a, &narrow4)
-    } else {
-      sse_none
-    };
-
-    // accumulate possible filter values into the tally
-    tally[0] += sse_none;
-    tally[mask] -= sse_none;
-    if flatp {
-      tally[mask] += sse_wide6;
-    } else {
-      tally[mask] += sse_narrow2;
-      tally[nhev] -= sse_narrow2;
-      tally[nhev] += sse_narrow4;
-    }
-  }
-}
-
-#[inline]
-fn mask8(
-  p3: i32, p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32, q3: i32,
-  shift: usize,
-) -> usize {
-  cmp::max(
-    limit_to_level(
-      cmp::max(
-        (p3 - p2).abs(),
+        (q1 - q0).abs(),
         cmp::max(
-          (p2 - p1).abs(),
+          (p2 - p0).abs(),
           cmp::max(
-            (p1 - p0).abs(),
-            cmp::max(
-              (q3 - q2).abs(),
-              cmp::max((q2 - q1).abs(), (q1 - q0).abs()),
-            ),
+            (q2 - q0).abs(),
+            cmp::max((p3 - p0).abs(), (q3 - q0).abs()),
           ),
         ),
       ),
-      shift,
-    ),
-    blimit_to_level((p0 - q0).abs() * 2 + (p1 - q1).abs() / 2, shift),
-  ) as usize
-}
+    )
+  }
 
-#[inline]
-fn flat8(
-  p3: i32, p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32, q3: i32,
-) -> usize {
-  cmp::max(
-    (p1 - p0).abs(),
-    cmp::max(
-      (q1 - q0).abs(),
+  #[inline]
+  fn deblock_size8_inner(
+    [p3, p2, p1, p0, q0, q1, q2, q3]: [i32; 8], level: usize, bd: usize,
+  ) -> Option<[i32; 6]> {
+    let shift = bd - 8;
+    let limit = (level as i32) << shift;
+    let blimit = (3 * level as i32 + 4) << shift;
+    let inner = cmp::max((p1 - p0).abs(), (q1 - q0).abs());
+    let adj = cmp::max(
+      inner,
       cmp::max(
-        (p2 - p0).abs(),
-        cmp::max((q2 - q0).abs(), cmp::max((p3 - p0).abs(), (q3 - q0).abs())),
+        cmp::max((p3 - p2).abs(), (p2 - p1).abs()),
+        cmp::max((q3 - q2).abs(), (q2 - q1).abs()),
       ),
-    ),
-  ) as usize
-}
-
-#[inline]
-fn deblock_size8_inner(
-  [p3, p2, p1, p0, q0, q1, q2, q3]: [i32; 8], level: usize, bd: usize,
-) -> Option<[i32; 6]> {
-  if mask8(p3, p2, p1, p0, q0, q1, q2, q3, bd - 8) <= level {
-    let flat = 1 << (bd - 8);
-    let x = if flat8(p3, p2, p1, p0, q0, q1, q2, q3) <= flat {
-      filter_wide8_6(p3, p2, p1, p0, q0, q1, q2, q3)
-    } else if nhev4(p1, p0, q0, q1, bd - 8) <= level {
-      filter_narrow4_6(p2, p1, p0, q0, q1, q2, bd - 8)
-    } else {
-      filter_narrow2_6(p2, p1, p0, q0, q1, q2, bd - 8)
-    };
-    Some(x)
-  } else {
-    None
-  }
-}
-
-// Assumes rec[0] is set 4 taps back from the edge
-fn deblock_v_size8<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
-) {
-  for y in 0..4 {
-    let p = &rec[y];
-    let vals = [
-      p[0].as_(),
-      p[1].as_(),
-      p[2].as_(),
-      p[3].as_(),
-      p[4].as_(),
-      p[5].as_(),
-      p[6].as_(),
-      p[7].as_(),
-    ];
-    if let Some(data) = deblock_size8_inner(vals, level, bd) {
-      copy_horizontal(rec, 1, y, &data);
-    }
-  }
-}
-
-// Assumes rec[0] is set 4 taps back from the edge
-fn deblock_h_size8<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
-) {
-  for x in 0..4 {
-    let vals = [
-      rec[0][x].as_(),
-      rec[1][x].as_(),
-      rec[2][x].as_(),
-      rec[3][x].as_(),
-      rec[4][x].as_(),
-      rec[5][x].as_(),
-      rec[6][x].as_(),
-      rec[7][x].as_(),
-    ];
-    if let Some(data) = deblock_size8_inner(vals, level, bd) {
-      copy_vertical(rec, x, 1, &data);
-    }
-  }
-}
-
-// Assumes rec[0] and src[0] are set 4 taps back from the edge.
-// Accesses eight taps, accumulates six pixels into the tally
-fn sse_size8<T: Pixel>(
-  rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
-  tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
-) {
-  let flat = 1 << (bd - 8);
-
-  for i in 0..4 {
-    let (p3, p2, p1, p0, q0, q1, q2, q3, a) = if horizontal_p {
-      // eight taps
-      (
-        rec[0][i].as_(),
-        rec[1][i].as_(),
-        rec[2][i].as_(),
-        rec[3][i].as_(),
-        rec[4][i].as_(),
-        rec[5][i].as_(),
-        rec[6][i].as_(),
-        rec[7][i].as_(),
-        // six pixels to compare so offset one forward
-        [
-          src[1][i].as_(),
-          src[2][i].as_(),
-          src[3][i].as_(),
-          src[4][i].as_(),
-          src[5][i].as_(),
-          src[6][i].as_(),
-        ],
-      )
-    } else {
-      // eight taps
-      (
-        rec[i][0].as_(),
-        rec[i][1].as_(),
-        rec[i][2].as_(),
-        rec[i][3].as_(),
-        rec[i][4].as_(),
-        rec[i][5].as_(),
-        rec[i][6].as_(),
-        rec[i][7].as_(),
-        // six pixels to compare so offset one forward
-        [
-          src[i][1].as_(),
-          src[i][2].as_(),
-          src[i][3].as_(),
-          src[i][4].as_(),
-          src[i][5].as_(),
-          src[i][6].as_(),
-        ],
-      )
-    };
-
-    // Four possibilities: no filter, wide8, narrow2 and narrow4
-    let none: [_; 6] = [p2, p1, p0, q0, q1, q2];
-    let wide8: [_; 6] = filter_wide8_6(p3, p2, p1, p0, q0, q1, q2, q3);
-    let narrow2: [_; 6] = filter_narrow2_6(p2, p1, p0, q0, q1, q2, bd - 8);
-    let narrow4: [_; 6] = filter_narrow4_6(p2, p1, p0, q0, q1, q2, bd - 8);
-
-    // mask8 sets the dividing line for filter vs no filter
-    // flat8 decides between wide and narrow filters (unrelated to level)
-    // nhev4 sets the dividing line between narrow2 and narrow4
-    let mask = clamp(
-      mask8(p3, p2, p1, p0, q0, q1, q2, q3, bd - 8),
-      1,
-      MAX_LOOP_FILTER + 1,
     );
-    let flatp = flat8(p3, p2, p1, p0, q0, q1, q2, q3) <= flat;
-    let nhev = clamp(nhev4(p1, p0, q0, q1, bd - 8), mask, MAX_LOOP_FILTER + 1);
-
-    // sse for each; short-circuit the 'special' no-op cases.
-    let sse_none = stride_sse(&a, &none);
-    let sse_wide8 = if flatp && mask <= MAX_LOOP_FILTER {
-      stride_sse(&a, &wide8)
-    } else {
-      sse_none
-    };
-    let sse_narrow2 =
-      if !flatp && nhev != mask { stride_sse(&a, &narrow2) } else { sse_none };
-    let sse_narrow4 = if !flatp && nhev <= MAX_LOOP_FILTER {
-      stride_sse(&a, &narrow4)
-    } else {
-      sse_none
-    };
-
-    // accumulate possible filter values into the tally
-    tally[0] += sse_none;
-    tally[mask] -= sse_none;
-    if flatp {
-      tally[mask] += sse_wide8;
-    } else {
-      tally[mask] += sse_narrow2;
-      tally[nhev] -= sse_narrow2;
-      tally[nhev] += sse_narrow4;
-    }
-  }
-}
-
-#[inline]
-fn flat14_outer(
-  p6: i32, p5: i32, p4: i32, p0: i32, q0: i32, q4: i32, q5: i32, q6: i32,
-) -> usize {
-  cmp::max(
-    (p4 - p0).abs(),
-    cmp::max(
-      (q4 - q0).abs(),
-      cmp::max(
-        (p5 - p0).abs(),
-        cmp::max((q5 - q0).abs(), cmp::max((p6 - p0).abs(), (q6 - q0).abs())),
-      ),
-    ),
-  ) as usize
-}
-
-#[inline]
-fn deblock_size14_inner(
-  [p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6]: [i32; 14],
-  level: usize, bd: usize,
-) -> Option<[i32; 12]> {
-  // 'mask' test
-  if mask8(p3, p2, p1, p0, q0, q1, q2, q3, bd - 8) <= level {
-    let flat = 1 << (bd - 8);
-    // inner flatness test
-    let x = if flat8(p3, p2, p1, p0, q0, q1, q2, q3) <= flat {
-      // outer flatness test
-      if flat14_outer(p6, p5, p4, p0, q0, q4, q5, q6) <= flat {
-        // sufficient flatness across 14 pixel width; run full-width filter
-        filter_wide14_12(
-          p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6,
-        )
+    let bl = (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1);
+    if adj <= limit && bl <= blimit {
+      let flat = 1i32 << shift;
+      let thresh = (level as i32 >> 4) << shift;
+      let x = if flat8(p3, p2, p1, p0, q0, q1, q2, q3) <= flat {
+        filter_wide8_6(p3, p2, p1, p0, q0, q1, q2, q3)
+      } else if inner <= thresh {
+        let n = filter_narrow4_4(p1, p0, q0, q1, shift);
+        [p2, n[0], n[1], n[2], n[3], q2]
       } else {
-        // only flat in inner area, run 8-tap
-        filter_wide8_12(p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5)
-      }
-    } else if nhev4(p1, p0, q0, q1, bd - 8) <= level {
-      // not flat, run narrow filter
-      filter_narrow4_12(p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, bd - 8)
+        let n = filter_narrow2_4(p1, p0, q0, q1, shift);
+        [p2, n[0], n[1], n[2], n[3], q2]
+      };
+      Some(x)
     } else {
-      filter_narrow2_12(p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, bd - 8)
-    };
-    Some(x)
-  } else {
-    None
-  }
-}
-
-// Assumes rec[0] is set 7 taps back from the edge
-fn deblock_v_size14<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
-) {
-  for y in 0..4 {
-    let p = &rec[y];
-    let vals = [
-      p[0].as_(),
-      p[1].as_(),
-      p[2].as_(),
-      p[3].as_(),
-      p[4].as_(),
-      p[5].as_(),
-      p[6].as_(),
-      p[7].as_(),
-      p[8].as_(),
-      p[9].as_(),
-      p[10].as_(),
-      p[11].as_(),
-      p[12].as_(),
-      p[13].as_(),
-    ];
-    if let Some(data) = deblock_size14_inner(vals, level, bd) {
-      copy_horizontal(rec, 1, y, &data);
+      None
     }
   }
-}
 
-// Assumes rec[0] is set 7 taps back from the edge
-fn deblock_h_size14<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
-) {
-  for x in 0..4 {
-    let vals = [
-      rec[0][x].as_(),
-      rec[1][x].as_(),
-      rec[2][x].as_(),
-      rec[3][x].as_(),
-      rec[4][x].as_(),
-      rec[5][x].as_(),
-      rec[6][x].as_(),
-      rec[7][x].as_(),
-      rec[8][x].as_(),
-      rec[9][x].as_(),
-      rec[10][x].as_(),
-      rec[11][x].as_(),
-      rec[12][x].as_(),
-      rec[13][x].as_(),
-    ];
-    if let Some(data) = deblock_size14_inner(vals, level, bd) {
-      copy_vertical(rec, x, 1, &data);
+  // Assumes rec[0] is set 4 taps back from the edge
+  pub fn deblock_v_size8<T: Pixel>(
+    rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+    _cpu: CpuFeatureLevel,
+  ) {
+    for y in 0..4 {
+      let p = &rec[y];
+      let vals = [
+        p[0].as_(),
+        p[1].as_(),
+        p[2].as_(),
+        p[3].as_(),
+        p[4].as_(),
+        p[5].as_(),
+        p[6].as_(),
+        p[7].as_(),
+      ];
+      if let Some(data) = deblock_size8_inner(vals, level, bd) {
+        copy_horizontal(rec, 1, y, &data);
+      }
     }
   }
-}
 
-// Assumes rec[0] and src[0] are set 7 taps back from the edge.
-// Accesses fourteen taps, accumulates twelve pixels into the tally
-fn sse_size14<T: Pixel>(
-  rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
-  tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
-) {
-  let flat = 1 << (bd - 8);
-  for i in 0..4 {
-    let (p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6, a) =
-      if horizontal_p {
-        // 14 taps
+  // Assumes rec[0] is set 4 taps back from the edge
+  pub fn deblock_h_size8<T: Pixel>(
+    rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+    _cpu: CpuFeatureLevel,
+  ) {
+    for x in 0..4 {
+      let vals = [
+        rec[0][x].as_(),
+        rec[1][x].as_(),
+        rec[2][x].as_(),
+        rec[3][x].as_(),
+        rec[4][x].as_(),
+        rec[5][x].as_(),
+        rec[6][x].as_(),
+        rec[7][x].as_(),
+      ];
+      if let Some(data) = deblock_size8_inner(vals, level, bd) {
+        copy_vertical(rec, x, 1, &data);
+      }
+    }
+  }
+
+  // Assumes rec[0] and src[0] are set 4 taps back from the edge.
+  // Accesses eight taps, accumulates six pixels into the tally
+  pub fn sse_size8<T: Pixel>(
+    rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
+    tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
+    _cpu: CpuFeatureLevel,
+  ) {
+    let shift = bd - 8;
+    let flat = 1i32 << shift;
+
+    for i in 0..4 {
+      let (p3, p2, p1, p0, q0, q1, q2, q3, a): (
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        [i32; 6],
+      ) = if horizontal_p {
         (
           rec[0][i].as_(),
           rec[1][i].as_(),
@@ -949,13 +756,6 @@ fn sse_size14<T: Pixel>(
           rec[5][i].as_(),
           rec[6][i].as_(),
           rec[7][i].as_(),
-          rec[8][i].as_(),
-          rec[9][i].as_(),
-          rec[10][i].as_(),
-          rec[11][i].as_(),
-          rec[12][i].as_(),
-          rec[13][i].as_(),
-          // 12 pixels to compare so offset one forward
           [
             src[1][i].as_(),
             src[2][i].as_(),
@@ -963,16 +763,9 @@ fn sse_size14<T: Pixel>(
             src[4][i].as_(),
             src[5][i].as_(),
             src[6][i].as_(),
-            src[7][i].as_(),
-            src[8][i].as_(),
-            src[9][i].as_(),
-            src[10][i].as_(),
-            src[11][i].as_(),
-            src[12][i].as_(),
           ],
         )
       } else {
-        // 14 taps
         (
           rec[i][0].as_(),
           rec[i][1].as_(),
@@ -982,13 +775,6 @@ fn sse_size14<T: Pixel>(
           rec[i][5].as_(),
           rec[i][6].as_(),
           rec[i][7].as_(),
-          rec[i][8].as_(),
-          rec[i][9].as_(),
-          rec[i][10].as_(),
-          rec[i][11].as_(),
-          rec[i][12].as_(),
-          rec[i][13].as_(),
-          // 12 pixels to compare so offset one forward
           [
             src[i][1].as_(),
             src[i][2].as_(),
@@ -996,102 +782,332 @@ fn sse_size14<T: Pixel>(
             src[i][4].as_(),
             src[i][5].as_(),
             src[i][6].as_(),
-            src[i][7].as_(),
-            src[i][8].as_(),
-            src[i][9].as_(),
-            src[i][10].as_(),
-            src[i][11].as_(),
-            src[i][12].as_(),
           ],
         )
       };
 
-    // Five possibilities: no filter, wide14, wide8, narrow2 and narrow4
-    let none: [i32; 12] = [p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5];
-    let wide14 =
-      filter_wide14_12(p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6);
-    let wide8 =
-      filter_wide8_12(p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5);
-    let narrow2 = filter_narrow2_12(
-      p5,
-      p4,
-      p3,
-      p2,
-      p1,
-      p0,
-      q0,
-      q1,
-      q2,
-      q3,
-      q4,
-      q5,
-      bd - 8,
-    );
-    let narrow4 = filter_narrow4_12(
-      p5,
-      p4,
-      p3,
-      p2,
-      p1,
-      p0,
-      q0,
-      q1,
-      q2,
-      q3,
-      q4,
-      q5,
-      bd - 8,
-    );
+      let sq0 = sq_diff(a[0], p2);
+      let sq1 = sq_diff(a[1], p1);
+      let sq2 = sq_diff(a[2], p0);
+      let sq3 = sq_diff(a[3], q0);
+      let sq4 = sq_diff(a[4], q1);
+      let sq5 = sq_diff(a[5], q2);
+      let sse_none = sq0 + sq1 + sq2 + sq3 + sq4 + sq5;
+      tally[0] += sse_none;
 
-    // mask8 sets the dividing line for filter vs no filter
-    // flat8 decides between wide and narrow filters (unrelated to level)
-    // flat14 decides between wide14 and wide8 filters
-    // nhev4 sets the dividing line between narrow2 and narrow4
-    let mask = clamp(
-      mask8(p3, p2, p1, p0, q0, q1, q2, q3, bd - 8),
-      1,
-      MAX_LOOP_FILTER + 1,
-    );
-    let flat8p = flat8(p3, p2, p1, p0, q0, q1, q2, q3) <= flat;
-    let flat14p = flat14_outer(p6, p5, p4, p0, q0, q4, q5, q6) <= flat;
-    let nhev = clamp(nhev4(p1, p0, q0, q1, bd - 8), mask, MAX_LOOP_FILTER + 1);
-
-    // sse for each; short-circuit the 'special' no-op cases.
-    let sse_none = stride_sse(&a, &none);
-    let sse_wide8 = if flat8p && !flat14p && mask <= MAX_LOOP_FILTER {
-      stride_sse(&a, &wide8)
-    } else {
-      sse_none
-    };
-    let sse_wide14 = if flat8p && flat14p && mask <= MAX_LOOP_FILTER {
-      stride_sse(&a, &wide14)
-    } else {
-      sse_none
-    };
-    let sse_narrow2 = if !flat8p && nhev != mask {
-      stride_sse(&a, &narrow2)
-    } else {
-      sse_none
-    };
-    let sse_narrow4 = if !flat8p && nhev <= MAX_LOOP_FILTER {
-      stride_sse(&a, &narrow4)
-    } else {
-      sse_none
-    };
-
-    // accumulate possible filter values into the tally
-    tally[0] += sse_none;
-    tally[mask] -= sse_none;
-    if flat8p {
-      if flat14p {
-        tally[mask] += sse_wide14;
-      } else {
-        tally[mask] += sse_wide8;
+      let inner = cmp::max((p1 - p0).abs(), (q1 - q0).abs());
+      let adj = cmp::max(
+        inner,
+        cmp::max(
+          cmp::max((p3 - p2).abs(), (p2 - p1).abs()),
+          cmp::max((q3 - q2).abs(), (q2 - q1).abs()),
+        ),
+      );
+      let bl = (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1);
+      let mask = clamp(
+        cmp::max(limit_to_level(adj, shift), blimit_to_level(bl, shift))
+          as usize,
+        1,
+        MAX_LOOP_FILTER + 1,
+      );
+      if mask == MAX_LOOP_FILTER + 1 {
+        continue;
       }
+
+      if flat8(p3, p2, p1, p0, q0, q1, q2, q3) <= flat {
+        let w = filter_wide8_6(p3, p2, p1, p0, q0, q1, q2, q3);
+        let sse_w = sq_diff(a[0], w[0])
+          + sq_diff(a[1], w[1])
+          + sq_diff(a[2], w[2])
+          + sq_diff(a[3], w[3])
+          + sq_diff(a[4], w[4])
+          + sq_diff(a[5], w[5]);
+        tally[mask] += sse_w - sse_none;
+      } else {
+        let nhev = clamp(
+          thresh_to_level(inner, shift) as usize,
+          mask,
+          MAX_LOOP_FILTER + 1,
+        );
+        let (d1, d2) = sse_narrow_deltas(
+          p1, p0, q0, q1, a[1], a[2], a[3], a[4], sq1, sq2, sq3, sq4, mask,
+          nhev, shift,
+        );
+        tally[mask] += d1;
+        tally[nhev] += d2;
+      }
+    }
+  }
+
+  #[inline]
+  fn flat14_outer(
+    p6: i32, p5: i32, p4: i32, p0: i32, q0: i32, q4: i32, q5: i32, q6: i32,
+  ) -> i32 {
+    cmp::max(
+      (p4 - p0).abs(),
+      cmp::max(
+        (q4 - q0).abs(),
+        cmp::max(
+          (p5 - p0).abs(),
+          cmp::max(
+            (q5 - q0).abs(),
+            cmp::max((p6 - p0).abs(), (q6 - q0).abs()),
+          ),
+        ),
+      ),
+    )
+  }
+
+  #[inline]
+  fn deblock_size14_inner(
+    [p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6]: [i32; 14],
+    level: usize, bd: usize,
+  ) -> Option<[i32; 12]> {
+    let shift = bd - 8;
+    let limit = (level as i32) << shift;
+    let blimit = (3 * level as i32 + 4) << shift;
+    let inner = cmp::max((p1 - p0).abs(), (q1 - q0).abs());
+    let adj = cmp::max(
+      inner,
+      cmp::max(
+        cmp::max((p3 - p2).abs(), (p2 - p1).abs()),
+        cmp::max((q3 - q2).abs(), (q2 - q1).abs()),
+      ),
+    );
+    let bl = (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1);
+    if adj <= limit && bl <= blimit {
+      let flat = 1i32 << shift;
+      let thresh = (level as i32 >> 4) << shift;
+      let x = if flat8(p3, p2, p1, p0, q0, q1, q2, q3) <= flat {
+        if flat14_outer(p6, p5, p4, p0, q0, q4, q5, q6) <= flat {
+          filter_wide14_12(
+            p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6,
+          )
+        } else {
+          let w = filter_wide8_6(p3, p2, p1, p0, q0, q1, q2, q3);
+          [p5, p4, p3, w[0], w[1], w[2], w[3], w[4], w[5], q3, q4, q5]
+        }
+      } else if inner <= thresh {
+        let n = filter_narrow4_4(p1, p0, q0, q1, shift);
+        [p5, p4, p3, p2, n[0], n[1], n[2], n[3], q2, q3, q4, q5]
+      } else {
+        let n = filter_narrow2_4(p1, p0, q0, q1, shift);
+        [p5, p4, p3, p2, n[0], n[1], n[2], n[3], q2, q3, q4, q5]
+      };
+      Some(x)
     } else {
-      tally[mask] += sse_narrow2;
-      tally[nhev] -= sse_narrow2;
-      tally[nhev] += sse_narrow4;
+      None
+    }
+  }
+
+  // Assumes rec[0] is set 7 taps back from the edge
+  pub fn deblock_v_size14<T: Pixel>(
+    rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+    _cpu: CpuFeatureLevel,
+  ) {
+    for y in 0..4 {
+      let p = &rec[y];
+      let vals = [
+        p[0].as_(),
+        p[1].as_(),
+        p[2].as_(),
+        p[3].as_(),
+        p[4].as_(),
+        p[5].as_(),
+        p[6].as_(),
+        p[7].as_(),
+        p[8].as_(),
+        p[9].as_(),
+        p[10].as_(),
+        p[11].as_(),
+        p[12].as_(),
+        p[13].as_(),
+      ];
+      if let Some(data) = deblock_size14_inner(vals, level, bd) {
+        copy_horizontal(rec, 1, y, &data);
+      }
+    }
+  }
+
+  // Assumes rec[0] is set 7 taps back from the edge
+  pub fn deblock_h_size14<T: Pixel>(
+    rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+    _cpu: CpuFeatureLevel,
+  ) {
+    for x in 0..4 {
+      let vals = [
+        rec[0][x].as_(),
+        rec[1][x].as_(),
+        rec[2][x].as_(),
+        rec[3][x].as_(),
+        rec[4][x].as_(),
+        rec[5][x].as_(),
+        rec[6][x].as_(),
+        rec[7][x].as_(),
+        rec[8][x].as_(),
+        rec[9][x].as_(),
+        rec[10][x].as_(),
+        rec[11][x].as_(),
+        rec[12][x].as_(),
+        rec[13][x].as_(),
+      ];
+      if let Some(data) = deblock_size14_inner(vals, level, bd) {
+        copy_vertical(rec, x, 1, &data);
+      }
+    }
+  }
+
+  // Assumes rec[0] and src[0] are set 7 taps back from the edge.
+  // Accesses fourteen taps, accumulates twelve pixels into the tally
+  pub fn sse_size14<T: Pixel>(
+    rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
+    tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
+    _cpu: CpuFeatureLevel,
+  ) {
+    let shift = bd - 8;
+    let flat = 1i32 << shift;
+    for i in 0..4 {
+      let (p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6, a) =
+        if horizontal_p {
+          (
+            rec[0][i].as_(),
+            rec[1][i].as_(),
+            rec[2][i].as_(),
+            rec[3][i].as_(),
+            rec[4][i].as_(),
+            rec[5][i].as_(),
+            rec[6][i].as_(),
+            rec[7][i].as_(),
+            rec[8][i].as_(),
+            rec[9][i].as_(),
+            rec[10][i].as_(),
+            rec[11][i].as_(),
+            rec[12][i].as_(),
+            rec[13][i].as_(),
+            [
+              src[1][i].as_(),
+              src[2][i].as_(),
+              src[3][i].as_(),
+              src[4][i].as_(),
+              src[5][i].as_(),
+              src[6][i].as_(),
+              src[7][i].as_(),
+              src[8][i].as_(),
+              src[9][i].as_(),
+              src[10][i].as_(),
+              src[11][i].as_(),
+              src[12][i].as_(),
+            ],
+          )
+        } else {
+          (
+            rec[i][0].as_(),
+            rec[i][1].as_(),
+            rec[i][2].as_(),
+            rec[i][3].as_(),
+            rec[i][4].as_(),
+            rec[i][5].as_(),
+            rec[i][6].as_(),
+            rec[i][7].as_(),
+            rec[i][8].as_(),
+            rec[i][9].as_(),
+            rec[i][10].as_(),
+            rec[i][11].as_(),
+            rec[i][12].as_(),
+            rec[i][13].as_(),
+            [
+              src[i][1].as_(),
+              src[i][2].as_(),
+              src[i][3].as_(),
+              src[i][4].as_(),
+              src[i][5].as_(),
+              src[i][6].as_(),
+              src[i][7].as_(),
+              src[i][8].as_(),
+              src[i][9].as_(),
+              src[i][10].as_(),
+              src[i][11].as_(),
+              src[i][12].as_(),
+            ],
+          )
+        };
+
+      let sq0 = sq_diff(a[0], p5);
+      let sq1 = sq_diff(a[1], p4);
+      let sq2 = sq_diff(a[2], p3);
+      let sq3 = sq_diff(a[3], p2);
+      let sq4 = sq_diff(a[4], p1);
+      let sq5 = sq_diff(a[5], p0);
+      let sq6 = sq_diff(a[6], q0);
+      let sq7 = sq_diff(a[7], q1);
+      let sq8 = sq_diff(a[8], q2);
+      let sq9 = sq_diff(a[9], q3);
+      let sq10 = sq_diff(a[10], q4);
+      let sq11 = sq_diff(a[11], q5);
+      let sse_mid6 = sq3 + sq4 + sq5 + sq6 + sq7 + sq8;
+      let sse_none = (sq0 + sq1 + sq2) + sse_mid6 + (sq9 + sq10 + sq11);
+      tally[0] += sse_none;
+
+      let inner = cmp::max((p1 - p0).abs(), (q1 - q0).abs());
+      let adj = cmp::max(
+        inner,
+        cmp::max(
+          cmp::max((p3 - p2).abs(), (p2 - p1).abs()),
+          cmp::max((q3 - q2).abs(), (q2 - q1).abs()),
+        ),
+      );
+      let bl = (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1);
+      let mask = clamp(
+        cmp::max(limit_to_level(adj, shift), blimit_to_level(bl, shift))
+          as usize,
+        1,
+        MAX_LOOP_FILTER + 1,
+      );
+      if mask == MAX_LOOP_FILTER + 1 {
+        continue;
+      }
+
+      if flat8(p3, p2, p1, p0, q0, q1, q2, q3) <= flat {
+        if flat14_outer(p6, p5, p4, p0, q0, q4, q5, q6) <= flat {
+          let w = filter_wide14_12(
+            p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6,
+          );
+          let sse_w14 = sq_diff(a[0], w[0])
+            + sq_diff(a[1], w[1])
+            + sq_diff(a[2], w[2])
+            + sq_diff(a[3], w[3])
+            + sq_diff(a[4], w[4])
+            + sq_diff(a[5], w[5])
+            + sq_diff(a[6], w[6])
+            + sq_diff(a[7], w[7])
+            + sq_diff(a[8], w[8])
+            + sq_diff(a[9], w[9])
+            + sq_diff(a[10], w[10])
+            + sq_diff(a[11], w[11]);
+          tally[mask] += sse_w14 - sse_none;
+        } else {
+          let w = filter_wide8_6(p3, p2, p1, p0, q0, q1, q2, q3);
+          let sse_w8_mid = sq_diff(a[3], w[0])
+            + sq_diff(a[4], w[1])
+            + sq_diff(a[5], w[2])
+            + sq_diff(a[6], w[3])
+            + sq_diff(a[7], w[4])
+            + sq_diff(a[8], w[5]);
+          tally[mask] += sse_w8_mid - sse_mid6;
+        }
+      } else {
+        let nhev = clamp(
+          thresh_to_level(inner, shift) as usize,
+          mask,
+          MAX_LOOP_FILTER + 1,
+        );
+        let (d1, d2) = sse_narrow_deltas(
+          p1, p0, q0, q1, a[4], a[5], a[6], a[7], sq4, sq5, sq6, sq7, mask,
+          nhev, shift,
+        );
+        tally[mask] += d1;
+        tally[nhev] += d2;
+      }
     }
   }
 }
@@ -1099,6 +1115,7 @@ fn sse_size14<T: Pixel>(
 fn filter_v_edge<T: Pixel>(
   deblock: &DeblockState, blocks: &TileBlocks, bo: TileBlockOffset,
   p: &mut PlaneRegionMut<T>, pli: usize, bd: usize, xdec: usize, ydec: usize,
+  cpu: CpuFeatureLevel,
 ) {
   let block = &blocks[bo];
   let txsize = if pli == 0 {
@@ -1124,16 +1141,16 @@ fn filter_v_edge<T: Pixel>(
         });
         match filter_size {
           4 => {
-            deblock_v_size4(&mut plane_region, level, bd);
+            deblock_v_size4(&mut plane_region, level, bd, cpu);
           }
           6 => {
-            deblock_v_size6(&mut plane_region, level, bd);
+            deblock_v_size6(&mut plane_region, level, bd, cpu);
           }
           8 => {
-            deblock_v_size8(&mut plane_region, level, bd);
+            deblock_v_size8(&mut plane_region, level, bd, cpu);
           }
           14 => {
-            deblock_v_size14(&mut plane_region, level, bd);
+            deblock_v_size14(&mut plane_region, level, bd, cpu);
           }
           _ => unreachable!(),
         }
@@ -1145,7 +1162,7 @@ fn filter_v_edge<T: Pixel>(
 fn sse_v_edge<T: Pixel>(
   blocks: &TileBlocks, bo: TileBlockOffset, rec_plane: &PlaneRegion<T>,
   src_plane: &PlaneRegion<T>, tally: &mut [i64; MAX_LOOP_FILTER + 2],
-  pli: usize, bd: usize, xdec: usize, ydec: usize,
+  pli: usize, bd: usize, xdec: usize, ydec: usize, cpu: CpuFeatureLevel,
 ) {
   let block = &blocks[bo];
   let txsize = if pli == 0 {
@@ -1175,16 +1192,16 @@ fn sse_v_edge<T: Pixel>(
       });
       match filter_size {
         4 => {
-          sse_size4(&rec_region, &src_region, tally, false, bd);
+          sse_size4(&rec_region, &src_region, tally, false, bd, cpu);
         }
         6 => {
-          sse_size6(&rec_region, &src_region, tally, false, bd);
+          sse_size6(&rec_region, &src_region, tally, false, bd, cpu);
         }
         8 => {
-          sse_size8(&rec_region, &src_region, tally, false, bd);
+          sse_size8(&rec_region, &src_region, tally, false, bd, cpu);
         }
         14 => {
-          sse_size14(&rec_region, &src_region, tally, false, bd);
+          sse_size14(&rec_region, &src_region, tally, false, bd, cpu);
         }
         _ => unreachable!(),
       }
@@ -1195,6 +1212,7 @@ fn sse_v_edge<T: Pixel>(
 fn filter_h_edge<T: Pixel>(
   deblock: &DeblockState, blocks: &TileBlocks, bo: TileBlockOffset,
   p: &mut PlaneRegionMut<T>, pli: usize, bd: usize, xdec: usize, ydec: usize,
+  cpu: CpuFeatureLevel,
 ) {
   let block = &blocks[bo];
   let txsize = if pli == 0 {
@@ -1220,16 +1238,16 @@ fn filter_h_edge<T: Pixel>(
         });
         match filter_size {
           4 => {
-            deblock_h_size4(&mut plane_region, level, bd);
+            deblock_h_size4(&mut plane_region, level, bd, cpu);
           }
           6 => {
-            deblock_h_size6(&mut plane_region, level, bd);
+            deblock_h_size6(&mut plane_region, level, bd, cpu);
           }
           8 => {
-            deblock_h_size8(&mut plane_region, level, bd);
+            deblock_h_size8(&mut plane_region, level, bd, cpu);
           }
           14 => {
-            deblock_h_size14(&mut plane_region, level, bd);
+            deblock_h_size14(&mut plane_region, level, bd, cpu);
           }
           _ => unreachable!(),
         }
@@ -1241,7 +1259,7 @@ fn filter_h_edge<T: Pixel>(
 fn sse_h_edge<T: Pixel>(
   blocks: &TileBlocks, bo: TileBlockOffset, rec_plane: &PlaneRegion<T>,
   src_plane: &PlaneRegion<T>, tally: &mut [i64; MAX_LOOP_FILTER + 2],
-  pli: usize, bd: usize, xdec: usize, ydec: usize,
+  pli: usize, bd: usize, xdec: usize, ydec: usize, cpu: CpuFeatureLevel,
 ) {
   let block = &blocks[bo];
   let txsize = if pli == 0 {
@@ -1272,16 +1290,16 @@ fn sse_h_edge<T: Pixel>(
 
       match filter_size {
         4 => {
-          sse_size4(&rec_region, &src_region, tally, true, bd);
+          sse_size4(&rec_region, &src_region, tally, true, bd, cpu);
         }
         6 => {
-          sse_size6(&rec_region, &src_region, tally, true, bd);
+          sse_size6(&rec_region, &src_region, tally, true, bd, cpu);
         }
         8 => {
-          sse_size8(&rec_region, &src_region, tally, true, bd);
+          sse_size8(&rec_region, &src_region, tally, true, bd, cpu);
         }
         14 => {
-          sse_size14(&rec_region, &src_region, tally, true, bd);
+          sse_size14(&rec_region, &src_region, tally, true, bd, cpu);
         }
         _ => unreachable!(),
       }
@@ -1294,6 +1312,7 @@ fn sse_h_edge<T: Pixel>(
 pub fn deblock_plane<T: Pixel>(
   deblock: &DeblockState, p: &mut PlaneRegionMut<T>, pli: usize,
   blocks: &TileBlocks, crop_w: usize, crop_h: usize, bd: usize,
+  cpu: CpuFeatureLevel,
 ) {
   let xdec = p.plane_cfg.xdec;
   let ydec = p.plane_cfg.ydec;
@@ -1346,6 +1365,7 @@ pub fn deblock_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
     }
     if rows > 1 << ydec {
@@ -1359,6 +1379,7 @@ pub fn deblock_plane<T: Pixel>(
           bd,
           xdec,
           ydec,
+          cpu,
         );
       }
     }
@@ -1378,6 +1399,7 @@ pub fn deblock_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
     }
     // run the rest of the row with both vertical and horizontal edge filtering.
@@ -1392,6 +1414,7 @@ pub fn deblock_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
       filter_h_edge(
         deblock,
@@ -1405,6 +1428,7 @@ pub fn deblock_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
     }
     // ..and the last two horizontal edges for the row
@@ -1421,6 +1445,7 @@ pub fn deblock_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
     }
     if cols >= 1 << xdec {
@@ -1436,6 +1461,7 @@ pub fn deblock_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
     }
   }
@@ -1452,6 +1478,7 @@ pub fn deblock_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
     }
   }
@@ -1462,7 +1489,7 @@ fn sse_plane<T: Pixel>(
   rec: &PlaneRegion<T>, src: &PlaneRegion<T>,
   v_sse: &mut [i64; MAX_LOOP_FILTER + 2],
   h_sse: &mut [i64; MAX_LOOP_FILTER + 2], pli: usize, blocks: &TileBlocks,
-  crop_w: usize, crop_h: usize, bd: usize,
+  crop_w: usize, crop_h: usize, bd: usize, cpu: CpuFeatureLevel,
 ) {
   let xdec = rec.plane_cfg.xdec;
   let ydec = rec.plane_cfg.ydec;
@@ -1493,6 +1520,7 @@ fn sse_plane<T: Pixel>(
       bd,
       xdec,
       ydec,
+      cpu,
     );
   }
 
@@ -1511,6 +1539,7 @@ fn sse_plane<T: Pixel>(
       bd,
       xdec,
       ydec,
+      cpu,
     );
     for x in (1 << xdec..cols).step_by(1 << xdec) {
       sse_v_edge(
@@ -1523,6 +1552,7 @@ fn sse_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
       sse_h_edge(
         blocks,
@@ -1534,6 +1564,7 @@ fn sse_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
     }
   }
@@ -1544,15 +1575,16 @@ fn sse_plane<T: Pixel>(
 pub fn deblock_filter_frame<T: Pixel>(
   deblock: &DeblockState, tile: &mut TileMut<T>, blocks: &TileBlocks,
   crop_w: usize, crop_h: usize, bd: usize, planes: usize,
+  cpu: CpuFeatureLevel,
 ) {
   tile.planes[..planes].par_iter_mut().enumerate().for_each(|(pli, plane)| {
-    deblock_plane(deblock, plane, pli, blocks, crop_w, crop_h, bd);
+    deblock_plane(deblock, plane, pli, blocks, crop_w, crop_h, bd, cpu);
   });
 }
 
 fn sse_optimize<T: Pixel>(
   rec: &Tile<T>, input: &Tile<T>, blocks: &TileBlocks, crop_w: usize,
-  crop_h: usize, bd: usize, monochrome: bool,
+  crop_h: usize, bd: usize, monochrome: bool, cpu: CpuFeatureLevel,
 ) -> [u8; 4] {
   // i64 allows us to accumulate a total of ~ 35 bits worth of pixels
   assert!(
@@ -1577,6 +1609,7 @@ fn sse_optimize<T: Pixel>(
       crop_w,
       crop_h,
       bd,
+      cpu,
     );
 
     for i in 1..=MAX_LOOP_FILTER {
@@ -1663,6 +1696,841 @@ pub fn deblock_filter_optimize<T: Pixel, U: Pixel>(
       crop_h,
       fi.sequence.bit_depth,
       fi.sequence.chroma_sampling == Cs400,
+      fi.cpu_feature_level,
     )
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+  use crate::api::EncoderConfig;
+  use crate::color::ChromaSampling;
+  use crate::encoder::{FrameState, Sequence};
+  use crate::frame::{AsRegion, Plane};
+  use crate::partition::BlockSize;
+  use crate::transform::TxSize;
+  use std::sync::Arc;
+
+  struct Lcg(u64);
+  impl Lcg {
+    fn next(&mut self) -> u64 {
+      self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+      self.0 >> 16
+    }
+    fn pix(&mut self, max_val: i32) -> i32 {
+      (self.next() % (max_val as u64 + 1)) as i32
+    }
+  }
+
+  /// Independent direct AV1 §7.14 reference (no threshold inversion,
+  /// no telescoping, no mul-hi /3, no outer-tap cancellation) for testing
+  /// both `rust::*` and dispatched SIMD tiers.
+  fn ref_clamp_s(x: i32, s: usize) -> i32 {
+    clamp(x, -128 << s, (128 << s) - 1)
+  }
+
+  fn ref_clamp_p(x: i32, s: usize) -> i32 {
+    clamp(x, 0, (256 << s) - 1)
+  }
+
+  fn ref_narrow2(p1: i32, p0: i32, q0: i32, q1: i32, s: usize) -> [i32; 4] {
+    let f0 = ref_clamp_s(p1 - q1, s);
+    let f = ref_clamp_s(f0 + 3 * (q0 - p0), s);
+    let f1 = ref_clamp_s(f + 4, s) >> 3;
+    let f2 = ref_clamp_s(f + 3, s) >> 3;
+    [p1, ref_clamp_p(p0 + f2, s), ref_clamp_p(q0 - f1, s), q1]
+  }
+
+  fn ref_narrow4(p1: i32, p0: i32, q0: i32, q1: i32, s: usize) -> [i32; 4] {
+    let f = ref_clamp_s(3 * (q0 - p0), s);
+    let f1 = ref_clamp_s(f + 4, s) >> 3;
+    let f2 = ref_clamp_s(f + 3, s) >> 3;
+    let f3 = (f1 + 1) >> 1;
+    [
+      ref_clamp_p(p1 + f3, s),
+      ref_clamp_p(p0 + f2, s),
+      ref_clamp_p(q0 - f1, s),
+      ref_clamp_p(q1 - f3, s),
+    ]
+  }
+
+  fn ref_deblock_line(
+    size: usize, t: &[i32], level: usize, bd: usize,
+  ) -> Vec<i32> {
+    let s = bd - 8;
+    let lim_lvl = |d: i32| (d + (1 << s) - 1) >> s;
+    let blim_lvl = |b: i32| (((b + (1 << s) - 1) >> s) - 2) / 3;
+    let thr_lvl = |d: i32| ((d + (1 << s) - 1) >> s) << 4;
+    let flat = 1i32 << s;
+    let lv = level as i32;
+
+    match size {
+      4 => {
+        let [p1, p0, q0, q1] = [t[0], t[1], t[2], t[3]];
+        let inner = cmp::max((p1 - p0).abs(), (q1 - q0).abs());
+        let mask = cmp::max(
+          lim_lvl(inner),
+          blim_lvl((p0 - q0).abs() * 2 + (p1 - q1).abs() / 2),
+        );
+        if mask <= lv {
+          if thr_lvl(inner) <= lv {
+            ref_narrow4(p1, p0, q0, q1, s).to_vec()
+          } else {
+            ref_narrow2(p1, p0, q0, q1, s).to_vec()
+          }
+        } else {
+          vec![p1, p0, q0, q1]
+        }
+      }
+      6 => {
+        let [p2, p1, p0, q0, q1, q2] = [t[0], t[1], t[2], t[3], t[4], t[5]];
+        let inner = cmp::max((p1 - p0).abs(), (q1 - q0).abs());
+        let adj = cmp::max(inner, cmp::max((p2 - p1).abs(), (q2 - q1).abs()));
+        let mask = cmp::max(
+          lim_lvl(adj),
+          blim_lvl((p0 - q0).abs() * 2 + (p1 - q1).abs() / 2),
+        );
+        if mask <= lv {
+          let f6 = cmp::max(inner, cmp::max((p2 - p0).abs(), (q2 - q0).abs()));
+          if f6 <= flat {
+            vec![
+              (p2 * 3 + p1 * 2 + p0 * 2 + q0 + 4) >> 3,
+              (p2 + p1 * 2 + p0 * 2 + q0 * 2 + q1 + 4) >> 3,
+              (p1 + p0 * 2 + q0 * 2 + q1 * 2 + q2 + 4) >> 3,
+              (p0 + q0 * 2 + q1 * 2 + q2 * 3 + 4) >> 3,
+            ]
+          } else if thr_lvl(inner) <= lv {
+            ref_narrow4(p1, p0, q0, q1, s).to_vec()
+          } else {
+            ref_narrow2(p1, p0, q0, q1, s).to_vec()
+          }
+        } else {
+          vec![p1, p0, q0, q1]
+        }
+      }
+      8 => {
+        let [p3, p2, p1, p0, q0, q1, q2, q3] =
+          [t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]];
+        let inner = cmp::max((p1 - p0).abs(), (q1 - q0).abs());
+        let adj = cmp::max(
+          inner,
+          cmp::max(
+            cmp::max((p3 - p2).abs(), (p2 - p1).abs()),
+            cmp::max((q3 - q2).abs(), (q2 - q1).abs()),
+          ),
+        );
+        let mask = cmp::max(
+          lim_lvl(adj),
+          blim_lvl((p0 - q0).abs() * 2 + (p1 - q1).abs() / 2),
+        );
+        if mask <= lv {
+          let f8 = cmp::max(
+            inner,
+            cmp::max(
+              cmp::max((p2 - p0).abs(), (q2 - q0).abs()),
+              cmp::max((p3 - p0).abs(), (q3 - q0).abs()),
+            ),
+          );
+          if f8 <= flat {
+            vec![
+              (p3 * 3 + p2 * 2 + p1 + p0 + q0 + 4) >> 3,
+              (p3 * 2 + p2 + p1 * 2 + p0 + q0 + q1 + 4) >> 3,
+              (p3 + p2 + p1 + p0 * 2 + q0 + q1 + q2 + 4) >> 3,
+              (p2 + p1 + p0 + q0 * 2 + q1 + q2 + q3 + 4) >> 3,
+              (p1 + p0 + q0 + q1 * 2 + q2 + q3 * 2 + 4) >> 3,
+              (p0 + q0 + q1 + q2 * 2 + q3 * 3 + 4) >> 3,
+            ]
+          } else {
+            let n = if thr_lvl(inner) <= lv {
+              ref_narrow4(p1, p0, q0, q1, s)
+            } else {
+              ref_narrow2(p1, p0, q0, q1, s)
+            };
+            vec![p2, n[0], n[1], n[2], n[3], q2]
+          }
+        } else {
+          vec![p2, p1, p0, q0, q1, q2]
+        }
+      }
+      14 => {
+        let [p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6] = [
+          t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10],
+          t[11], t[12], t[13],
+        ];
+        let inner = cmp::max((p1 - p0).abs(), (q1 - q0).abs());
+        let adj = cmp::max(
+          inner,
+          cmp::max(
+            cmp::max((p3 - p2).abs(), (p2 - p1).abs()),
+            cmp::max((q3 - q2).abs(), (q2 - q1).abs()),
+          ),
+        );
+        let mask = cmp::max(
+          lim_lvl(adj),
+          blim_lvl((p0 - q0).abs() * 2 + (p1 - q1).abs() / 2),
+        );
+        if mask <= lv {
+          let f8 = cmp::max(
+            inner,
+            cmp::max(
+              cmp::max((p2 - p0).abs(), (q2 - q0).abs()),
+              cmp::max((p3 - p0).abs(), (q3 - q0).abs()),
+            ),
+          );
+          if f8 <= flat {
+            let f14 = cmp::max(
+              cmp::max((p4 - p0).abs(), (q4 - q0).abs()),
+              cmp::max(
+                cmp::max((p5 - p0).abs(), (q5 - q0).abs()),
+                cmp::max((p6 - p0).abs(), (q6 - q0).abs()),
+              ),
+            );
+            if f14 <= flat {
+              vec![
+                (p6 * 7 + p5 * 2 + p4 * 2 + p3 + p2 + p1 + p0 + q0 + 8) >> 4,
+                (p6 * 5
+                  + p5 * 2
+                  + p4 * 2
+                  + p3 * 2
+                  + p2
+                  + p1
+                  + p0
+                  + q0
+                  + q1
+                  + 8)
+                  >> 4,
+                (p6 * 4
+                  + p5
+                  + p4 * 2
+                  + p3 * 2
+                  + p2 * 2
+                  + p1
+                  + p0
+                  + q0
+                  + q1
+                  + q2
+                  + 8)
+                  >> 4,
+                (p6 * 3
+                  + p5
+                  + p4
+                  + p3 * 2
+                  + p2 * 2
+                  + p1 * 2
+                  + p0
+                  + q0
+                  + q1
+                  + q2
+                  + q3
+                  + 8)
+                  >> 4,
+                (p6 * 2
+                  + p5
+                  + p4
+                  + p3
+                  + p2 * 2
+                  + p1 * 2
+                  + p0 * 2
+                  + q0
+                  + q1
+                  + q2
+                  + q3
+                  + q4
+                  + 8)
+                  >> 4,
+                (p6
+                  + p5
+                  + p4
+                  + p3
+                  + p2
+                  + p1 * 2
+                  + p0 * 2
+                  + q0 * 2
+                  + q1
+                  + q2
+                  + q3
+                  + q4
+                  + q5
+                  + 8)
+                  >> 4,
+                (p5
+                  + p4
+                  + p3
+                  + p2
+                  + p1
+                  + p0 * 2
+                  + q0 * 2
+                  + q1 * 2
+                  + q2
+                  + q3
+                  + q4
+                  + q5
+                  + q6
+                  + 8)
+                  >> 4,
+                (p4
+                  + p3
+                  + p2
+                  + p1
+                  + p0
+                  + q0 * 2
+                  + q1 * 2
+                  + q2 * 2
+                  + q3
+                  + q4
+                  + q5
+                  + q6 * 2
+                  + 8)
+                  >> 4,
+                (p3
+                  + p2
+                  + p1
+                  + p0
+                  + q0
+                  + q1 * 2
+                  + q2 * 2
+                  + q3 * 2
+                  + q4
+                  + q5
+                  + q6 * 3
+                  + 8)
+                  >> 4,
+                (p2
+                  + p1
+                  + p0
+                  + q0
+                  + q1
+                  + q2 * 2
+                  + q3 * 2
+                  + q4 * 2
+                  + q5
+                  + q6 * 4
+                  + 8)
+                  >> 4,
+                (p1
+                  + p0
+                  + q0
+                  + q1
+                  + q2
+                  + q3 * 2
+                  + q4 * 2
+                  + q5 * 2
+                  + q6 * 5
+                  + 8)
+                  >> 4,
+                (p0 + q0 + q1 + q2 + q3 + q4 * 2 + q5 * 2 + q6 * 7 + 8) >> 4,
+              ]
+            } else {
+              let w8 = ref_deblock_line(8, &t[3..11], level, bd);
+              vec![
+                p5, p4, p3, w8[0], w8[1], w8[2], w8[3], w8[4], w8[5], q3, q4,
+                q5,
+              ]
+            }
+          } else {
+            let n = if thr_lvl(inner) <= lv {
+              ref_narrow4(p1, p0, q0, q1, s)
+            } else {
+              ref_narrow2(p1, p0, q0, q1, s)
+            };
+            vec![p5, p4, p3, p2, n[0], n[1], n[2], n[3], q2, q3, q4, q5]
+          }
+        } else {
+          vec![p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5]
+        }
+      }
+      _ => unreachable!(),
+    }
+  }
+
+  fn gen_line(rng: &mut Lcg, size: usize, bd: usize, mode: usize) -> Vec<i32> {
+    let shift = bd - 8;
+    let max_val = (1i32 << bd) - 1;
+    let base = rng.pix(max_val);
+    let mut v = vec![0i32; size];
+    match mode % 8 {
+      // Exact flat across all taps
+      0 => {
+        for x in &mut v {
+          *x = (base + ((rng.next() % 3) as i32 - 1) * (1 << shift))
+            .clamp(0, max_val);
+        }
+      }
+      // Inner flat (<= flat), outer slightly above flat (triggers wide8 in size14)
+      1 => {
+        let mid = size / 2;
+        for (k, x) in v.iter_mut().enumerate() {
+          let dist = if k < mid { mid - 1 - k } else { k - mid };
+          let d = if dist <= 3 {
+            ((rng.next() % 3) as i32 - 1) * (1 << shift)
+          } else {
+            ((rng.next() % 21) as i32 - 10) * (1 << shift)
+          };
+          *x = (base + d).clamp(0, max_val);
+        }
+      }
+      // Boundary around flat = 1 << shift (exact flat and flat + 1)
+      2 => {
+        let delta =
+          if (mode / 8) % 2 == 0 { 1 << shift } else { (1 << shift) + 1 };
+        for (k, x) in v.iter_mut().enumerate() {
+          *x = if k == 0 || k == size - 1 {
+            (base + delta).clamp(0, max_val)
+          } else {
+            base
+          };
+        }
+      }
+      // Narrow4 regime (gentle step at edge, low inner gradient)
+      3 => {
+        let step = 3 << shift;
+        for (k, x) in v.iter_mut().enumerate() {
+          let s = if k < size / 2 { -step } else { step };
+          *x = (base + s + ((rng.next() % 3) as i32 - 1)).clamp(0, max_val);
+        }
+      }
+      // Narrow2 / HEV regime (higher inner gradient)
+      4 => {
+        for x in &mut v {
+          *x = (base + (((rng.next() % 25) as i32 - 12) << shift))
+            .clamp(0, max_val);
+        }
+      }
+      // Exact threshold boundary around limit / blimit / thresh
+      5 => {
+        let step = (rng.next() % 64) as i32;
+        let d = (step << shift) + ((rng.next() % 3) as i32 - 1);
+        for (k, x) in v.iter_mut().enumerate() {
+          *x = if k < size / 2 {
+            (max_val / 2 - d / 2).clamp(0, max_val)
+          } else {
+            (max_val / 2 + (d + 1) / 2).clamp(0, max_val)
+          };
+        }
+      }
+      // Pixel extremes (0 and max_val, tests clamping & u16 wide14 max 65528)
+      6 => {
+        for x in &mut v {
+          *x = match rng.next() % 4 {
+            0 => 0,
+            1 => max_val,
+            2 => 1,
+            _ => max_val - 1,
+          };
+        }
+      }
+      // Uniform random
+      _ => {
+        for x in &mut v {
+          *x = rng.pix(max_val);
+        }
+      }
+    }
+    v
+  }
+
+  fn test_kernels_for_pixel<T: Pixel>(bd: usize) {
+    let mut rng = Lcg(0x1357_9bdf_2468_ace0 ^ (bd as u64));
+    let max_cpu = CpuFeatureLevel::default();
+    let cpus: Vec<CpuFeatureLevel> = CpuFeatureLevel::all()
+      .iter()
+      .copied()
+      .filter(|&c| c <= max_cpu)
+      .collect();
+
+    for &size in &[4usize, 6, 8, 14] {
+      let out_off = usize::from(size > 4);
+      let out_len = if size == 4 { 4 } else { size - 2 };
+
+      // Test both tight (exact-size, 0-padding) and padded planes to catch any OOB read.
+      for &pad in &[0usize, 8] {
+        for case_idx in 0..48 {
+          let mut lines = Vec::with_capacity(4);
+          let mut src_lines = Vec::with_capacity(4);
+          for l in 0..4 {
+            // Mix different modes across the 4 lanes to stress partial-mask blending!
+            let mode = case_idx * 3 + l * 7;
+            lines.push(gen_line(&mut rng, size, bd, mode));
+            src_lines.push(gen_line(&mut rng, size, bd, mode + 1));
+          }
+
+          // ---- Vertical deblock ----
+          for &level in &[0usize, 1, 7, 15, 16, 24, 31, 32, 48, 63] {
+            let mut base_plane = Plane::<T>::new(size, 4, 0, 0, pad, pad);
+            for y in 0..4 {
+              let row_off = (base_plane.cfg.yorigin + y)
+                * base_plane.cfg.stride
+                + base_plane.cfg.xorigin;
+              for x in 0..size {
+                base_plane.data[row_off + x] = T::cast_from(lines[y][x]);
+              }
+            }
+
+            // Verify against independent direct AV1 §7.14 reference
+            let mut expected = base_plane.clone();
+            for y in 0..4 {
+              let ref_out = ref_deblock_line(size, &lines[y], level, bd);
+              let row_off = (expected.cfg.yorigin + y) * expected.cfg.stride
+                + expected.cfg.xorigin;
+              for (k, &v) in ref_out.iter().enumerate() {
+                expected.data[row_off + out_off + k] = T::cast_from(v);
+              }
+            }
+
+            for &cpu in &cpus {
+              let mut work = base_plane.clone();
+              {
+                let mut reg = work.as_region_mut();
+                match size {
+                  4 => deblock_v_size4(&mut reg, level, bd, cpu),
+                  6 => deblock_v_size6(&mut reg, level, bd, cpu),
+                  8 => deblock_v_size8(&mut reg, level, bd, cpu),
+                  14 => deblock_v_size14(&mut reg, level, bd, cpu),
+                  _ => unreachable!(),
+                }
+              }
+              assert_eq!(
+                work.data, expected.data,
+                "deblock_v_size{size} mismatch bd={bd} level={level} cpu={cpu:?} pad={pad} case={case_idx}"
+              );
+            }
+          }
+
+          // ---- Horizontal deblock ----
+          for &level in &[0usize, 1, 7, 15, 16, 24, 31, 32, 48, 63] {
+            let mut base_plane = Plane::<T>::new(4, size, 0, 0, pad, pad);
+            for y in 0..size {
+              let row_off = (base_plane.cfg.yorigin + y)
+                * base_plane.cfg.stride
+                + base_plane.cfg.xorigin;
+              for x in 0..4 {
+                base_plane.data[row_off + x] = T::cast_from(lines[x][y]);
+              }
+            }
+
+            let mut expected = base_plane.clone();
+            for x in 0..4 {
+              let ref_out = ref_deblock_line(size, &lines[x], level, bd);
+              for (k, &v) in ref_out.iter().enumerate() {
+                let row_off = (expected.cfg.yorigin + out_off + k)
+                  * expected.cfg.stride
+                  + expected.cfg.xorigin;
+                expected.data[row_off + x] = T::cast_from(v);
+              }
+            }
+
+            for &cpu in &cpus {
+              let mut work = base_plane.clone();
+              {
+                let mut reg = work.as_region_mut();
+                match size {
+                  4 => deblock_h_size4(&mut reg, level, bd, cpu),
+                  6 => deblock_h_size6(&mut reg, level, bd, cpu),
+                  8 => deblock_h_size8(&mut reg, level, bd, cpu),
+                  14 => deblock_h_size14(&mut reg, level, bd, cpu),
+                  _ => unreachable!(),
+                }
+              }
+              assert_eq!(
+                work.data, expected.data,
+                "deblock_h_size{size} mismatch bd={bd} level={level} cpu={cpu:?} pad={pad} case={case_idx}"
+              );
+            }
+          }
+
+          // ---- SSE vertical & horizontal ----
+          for &horiz in &[false, true] {
+            let (pw, ph) = if horiz { (4, size) } else { (size, 4) };
+            let mut rec_plane = Plane::<T>::new(pw, ph, 0, 0, pad, pad);
+            let mut src_plane = Plane::<T>::new(pw, ph, 0, 0, pad, pad);
+            for l in 0..4 {
+              for t in 0..size {
+                let (x, y) = if horiz { (l, t) } else { (t, l) };
+                let ro = (rec_plane.cfg.yorigin + y) * rec_plane.cfg.stride
+                  + rec_plane.cfg.xorigin;
+                let so = (src_plane.cfg.yorigin + y) * src_plane.cfg.stride
+                  + src_plane.cfg.xorigin;
+                rec_plane.data[ro + x] = T::cast_from(lines[l][t]);
+                src_plane.data[so + x] = T::cast_from(src_lines[l][t]);
+              }
+            }
+
+            // Exhaustive 64-level AV1 §7.14 SSE reference
+            let mut ref_cum = [0i64; MAX_LOOP_FILTER + 1];
+            for (lv, slot) in ref_cum.iter_mut().enumerate() {
+              let mut acc = 0i64;
+              for l in 0..4 {
+                let out = if lv == 0 {
+                  lines[l][out_off..out_off + out_len].to_vec()
+                } else {
+                  ref_deblock_line(size, &lines[l], lv, bd)
+                };
+                for k in 0..out_len {
+                  let d = src_lines[l][out_off + k] - out[k];
+                  acc += (d * d) as i64;
+                }
+              }
+              *slot = acc;
+            }
+
+            let mut rust_tally = [0i64; MAX_LOOP_FILTER + 2];
+            match size {
+              4 => rust::sse_size4(
+                &rec_plane.as_region(),
+                &src_plane.as_region(),
+                &mut rust_tally,
+                horiz,
+                bd,
+                CpuFeatureLevel::RUST,
+              ),
+              6 => rust::sse_size6(
+                &rec_plane.as_region(),
+                &src_plane.as_region(),
+                &mut rust_tally,
+                horiz,
+                bd,
+                CpuFeatureLevel::RUST,
+              ),
+              8 => rust::sse_size8(
+                &rec_plane.as_region(),
+                &src_plane.as_region(),
+                &mut rust_tally,
+                horiz,
+                bd,
+                CpuFeatureLevel::RUST,
+              ),
+              14 => rust::sse_size14(
+                &rec_plane.as_region(),
+                &src_plane.as_region(),
+                &mut rust_tally,
+                horiz,
+                bd,
+                CpuFeatureLevel::RUST,
+              ),
+              _ => unreachable!(),
+            }
+            // Check rust prefix sum against exhaustive 64-level AV1 §7.14 spec
+            let mut cum = rust_tally;
+            for i in 1..=MAX_LOOP_FILTER {
+              cum[i] += cum[i - 1];
+            }
+            assert_eq!(
+              &cum[..=MAX_LOOP_FILTER],
+              &ref_cum[..],
+              "rust sse_size{size} spec mismatch bd={bd} horiz={horiz} case={case_idx}"
+            );
+
+            // Check every CpuFeatureLevel matches rust_tally on ALL 65 slots
+            for &cpu in &cpus {
+              let mut tally = [0i64; MAX_LOOP_FILTER + 2];
+              match size {
+                4 => sse_size4(
+                  &rec_plane.as_region(),
+                  &src_plane.as_region(),
+                  &mut tally,
+                  horiz,
+                  bd,
+                  cpu,
+                ),
+                6 => sse_size6(
+                  &rec_plane.as_region(),
+                  &src_plane.as_region(),
+                  &mut tally,
+                  horiz,
+                  bd,
+                  cpu,
+                ),
+                8 => sse_size8(
+                  &rec_plane.as_region(),
+                  &src_plane.as_region(),
+                  &mut tally,
+                  horiz,
+                  bd,
+                  cpu,
+                ),
+                14 => sse_size14(
+                  &rec_plane.as_region(),
+                  &src_plane.as_region(),
+                  &mut tally,
+                  horiz,
+                  bd,
+                  cpu,
+                ),
+                _ => unreachable!(),
+              }
+              assert_eq!(
+                tally, rust_tally,
+                "sse_size{size} tally mismatch bd={bd} horiz={horiz} cpu={cpu:?} pad={pad} case={case_idx}"
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  fn test_plane_and_optimize<T: Pixel>(
+    bd: usize, width: usize, height: usize, chroma_sampling: ChromaSampling,
+  ) {
+    let config = Arc::new(EncoderConfig {
+      width,
+      height,
+      bit_depth: bd,
+      chroma_sampling,
+      ..Default::default()
+    });
+    let sequence = Arc::new(Sequence::new(&config));
+    let mut fi_rust =
+      FrameInvariants::<T>::new(config.clone(), sequence.clone());
+    fi_rust.cpu_feature_level = CpuFeatureLevel::RUST;
+
+    let mut fb =
+      FrameBlocks::new(fi_rust.sb_width * 16, fi_rust.sb_height * 16);
+    for y in 0..fb.rows {
+      for x in 0..fb.cols {
+        let sel = ((x >> 1) + (y >> 1) * 3) % 4;
+        let (bs, tx) = match sel {
+          0 => (BlockSize::BLOCK_4X4, TxSize::TX_4X4),
+          1 => (BlockSize::BLOCK_8X8, TxSize::TX_8X8),
+          2 => (BlockSize::BLOCK_16X16, TxSize::TX_16X16),
+          _ => (BlockSize::BLOCK_32X32, TxSize::TX_32X32),
+        };
+        let b = &mut fb[y][x];
+        b.bsize = bs;
+        b.txsize = tx;
+        b.n4_w = bs.width_mi() as u8;
+        b.n4_h = bs.height_mi() as u8;
+        b.skip = false;
+      }
+    }
+    let tb = fb.as_tile_blocks();
+
+    let mut fs = FrameState::<T>::new(&fi_rust);
+    let mut rng = Lcg(0xfeed_face_cafe_babe ^ (bd as u64) ^ (width as u64));
+    let max_val = (1i32 << bd) - 1;
+    let planes = if chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
+    {
+      let rec = Arc::get_mut(&mut fs.rec).unwrap();
+      let inp = Arc::get_mut(&mut fs.input).unwrap();
+      for p in 0..planes {
+        let w = rec.planes[p].cfg.width;
+        let h = rec.planes[p].cfg.height;
+        let rs = rec.planes[p].cfg.stride;
+        let rx = rec.planes[p].cfg.xorigin;
+        let ry = rec.planes[p].cfg.yorigin;
+        let is = inp.planes[p].cfg.stride;
+        let ix = inp.planes[p].cfg.xorigin;
+        let iy = inp.planes[p].cfg.yorigin;
+        for y in 0..h {
+          for x in 0..w {
+            let v = if ((x / 8) ^ (y / 8)) & 1 == 0 {
+              ((120 + ((x + y) & 7)) << (bd - 8)) as i32
+            } else {
+              rng.pix(max_val)
+            };
+            let v_inp = (v + ((rng.next() % 11) as i32 - 5)).clamp(0, max_val);
+            rec.planes[p].data[(ry + y) * rs + rx + x] = T::cast_from(v);
+            inp.planes[p].data[(iy + y) * is + ix + x] = T::cast_from(v_inp);
+          }
+        }
+      }
+    }
+
+    let max_cpu = CpuFeatureLevel::default();
+    let cpus: Vec<CpuFeatureLevel> = CpuFeatureLevel::all()
+      .iter()
+      .copied()
+      .filter(|&c| c <= max_cpu)
+      .collect();
+
+    let ref_levels = fs.apply_tile_state_mut(|ts| {
+      deblock_filter_optimize(
+        &fi_rust,
+        &ts.rec.as_const(),
+        &ts.input_tile,
+        &tb,
+        width,
+        height,
+      )
+    });
+
+    for &cpu in &cpus {
+      let mut fi = FrameInvariants::<T>::new(config.clone(), sequence.clone());
+      fi.cpu_feature_level = cpu;
+      let levels = fs.apply_tile_state_mut(|ts| {
+        deblock_filter_optimize(
+          &fi,
+          &ts.rec.as_const(),
+          &ts.input_tile,
+          &tb,
+          width,
+          height,
+        )
+      });
+      assert_eq!(
+        levels, ref_levels,
+        "deblock_filter_optimize mismatch bd={bd} {width}x{height} {chroma_sampling:?} cpu={cpu:?}"
+      );
+    }
+
+    let deblock =
+      DeblockState { levels: [24, 20, 18, 16], ..Default::default() };
+    let orig_planes = fs.rec.planes.clone();
+    let mut ref_planes = orig_planes.clone();
+    for (pli, plane) in ref_planes.iter_mut().enumerate().take(planes) {
+      let mut reg = plane.as_region_mut();
+      deblock_plane(
+        &deblock,
+        &mut reg,
+        pli,
+        &tb,
+        width,
+        height,
+        bd,
+        CpuFeatureLevel::RUST,
+      );
+    }
+
+    for &cpu in &cpus {
+      let mut work_planes = orig_planes.clone();
+      for (pli, plane) in work_planes.iter_mut().enumerate().take(planes) {
+        let mut reg = plane.as_region_mut();
+        deblock_plane(&deblock, &mut reg, pli, &tb, width, height, bd, cpu);
+        assert_eq!(
+          plane.data, ref_planes[pli].data,
+          "deblock_plane mismatch pli={pli} bd={bd} {width}x{height} {chroma_sampling:?} cpu={cpu:?}"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn deblock_kernels_8bit() {
+    test_kernels_for_pixel::<u8>(8);
+  }
+
+  #[test]
+  fn deblock_kernels_10bit() {
+    test_kernels_for_pixel::<u16>(10);
+  }
+
+  #[test]
+  fn deblock_kernels_12bit() {
+    test_kernels_for_pixel::<u16>(12);
+  }
+
+  #[test]
+  fn deblock_plane_and_optimize_parity() {
+    for &cs in &[
+      ChromaSampling::Cs420,
+      ChromaSampling::Cs422,
+      ChromaSampling::Cs444,
+      ChromaSampling::Cs400,
+    ] {
+      test_plane_and_optimize::<u8>(8, 70, 54, cs);
+      test_plane_and_optimize::<u16>(10, 70, 54, cs);
+    }
+    test_plane_and_optimize::<u16>(12, 64, 64, ChromaSampling::Cs420);
   }
 }

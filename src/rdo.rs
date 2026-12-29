@@ -2322,6 +2322,7 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
         crop_h,
         fi.sequence.bit_depth,
         planes,
+        fi.cpu_feature_level,
       );
     }
   }
