@@ -3293,6 +3293,7 @@ fn encode_tile_group<T: Pixel>(
         fi.height,
         fi.sequence.bit_depth,
         planes,
+        fi.cpu_feature_level,
       );
     });
   }
@@ -3625,6 +3626,7 @@ fn encode_tile<'a, T: Pixel>(
         fi.height,
         fi.sequence.bit_depth,
         planes,
+        fi.cpu_feature_level,
       );
 
       // rdo lf and write
